@@ -274,13 +274,19 @@ class ModelPool:
 
     @classmethod
     def release_all(cls) -> None:
-        """Explicitly release all pooled GPU models back to CPU and clear CUDA cache."""
+        """Explicitly release all pooled GPU models (including SAM 2.1) back to CPU and clear CUDA cache."""
         unload_model(cls._geocalib, cls._m2f_model, cls._m2f_processor, cls._unidepth)
         cls._geocalib = None
         cls._m2f_model = None
         cls._m2f_processor = None
         cls._m2f_class_sets = None
         cls._unidepth = None
+        try:
+            from .ego_sam2 import Sam2EgoPool
+
+            Sam2EgoPool.release_all()
+        except Exception:
+            pass
         log_vram("pool_released_all")
 
 

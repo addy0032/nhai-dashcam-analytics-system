@@ -276,3 +276,32 @@ def test_nearfield_planar_consistency_and_distorted_ignore_horizon() -> None:
     roi_bad = dict(roi_ok, iso_distance_polylines=iso_compressed)
     with pytest.raises(AssertionError, match="Near-field planar consistency violated"):
         assert_nearfield_planar_consistency(roi_bad, tol_rel=0.08)
+
+
+def test_bottom_border_secant_chord_negative_roll_and_k1() -> None:
+    """Negative roll + negative k1 dipping 4m below H-1 must never bridge a secant chord above 5m."""
+    W, H = 2560, 1440
+    cutoffs = [4, 5, 6, 8, 9, 10, 14, 15, 16, 18, 20, 22, 25, 28, 30, 35, 40, 45]
+    # Reproduces Ramban-Banihal clip #138 geometry (low horizon + negative roll + negative barrel distortion)
+    for roll_deg, v_vp_norm, h_cam, k1 in (
+        (-3.4, 0.745, 1.55, -0.068),
+        (-4.5, 0.735, 1.62, -0.068),
+        (-3.3, 0.720, 1.68, -0.085),
+    ):
+        K = intrinsics_from_hfov(W, H, hfov_deg=106.0, k1=k1)
+        geom = PlanarRoadGeometry(
+            intrinsics=K,
+            u_vp=W * 0.48,
+            v_vp=H * v_vp_norm,
+            roll_deg=roll_deg,
+            h_cam_m=h_cam,
+        )
+        hor = geom.horizon_polyline(num_points=48)
+        iso = geom.all_iso_distance_polylines(cutoffs, num_points=48)
+        assert_strict_iso_monotonicity(iso, hor, W, H)
+
+        # Also test horizon-anchored spline path with the same negative roll + negative k1
+        dv_samples = np.linspace(25.0, 340.0, 4000)
+        zg_samples = (geom.h_cam_m * K.fy) / dv_samples
+        iso_sp, _ = fit_horizon_anchored_iso_polylines(dv_samples, zg_samples, geom, cutoffs, num_points=48)
+        assert_strict_iso_monotonicity(iso_sp, hor, W, H)

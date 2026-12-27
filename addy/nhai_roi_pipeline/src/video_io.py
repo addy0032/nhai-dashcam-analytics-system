@@ -146,6 +146,13 @@ def iter_sampled_frames(
     out_w, out_h = resize_wh if resize_wh else (meta.width, meta.height)
     step_frames = max(1, int(round(meta.fps / sample_hz)))
 
+    # Micro-clip guard (< 1.2 s, e.g. 0.2 s 6-frame cut): decode frame 0 directly instead of 3 empty FFmpeg fps=1 passes
+    if meta.duration_s < 1.2 and sample_hz <= 1.5:
+        burst0 = read_frame_burst(path, 0.0, num_frames=1, resize_wh=resize_wh, meta=meta)
+        if burst0:
+            yield 0, 0.0, burst0[0]
+            return
+
     if _has_ffmpeg():
         vf_parts = [f"fps={sample_hz:.4f}"]
         if resize_wh:
@@ -367,6 +374,13 @@ def iter_sampled_crops(
     cw = max(2, ((x2 - x1) // 2) * 2)
     ch = max(2, ((y2 - y1) // 2) * 2)
     step_frames = max(1, int(round(meta.fps / sample_hz)))
+
+    # Micro-clip guard (< 1.2 s): decode frame 0 directly instead of triggering 3 empty FFmpeg fps=1 retries
+    if meta.duration_s < 1.2 and sample_hz <= 1.5:
+        burst0 = read_frame_burst(path, 0.0, num_frames=1, resize_wh=None, meta=meta)
+        if burst0:
+            yield 0, 0.0, burst0[0][y1 : y1 + ch, x1 : x1 + cw].copy()
+            return
 
     fast_kf_crops = _try_keyframe_packet_osd_crops(path, x1, y1, cw, ch, sample_hz=sample_hz, meta=meta)
     if fast_kf_crops is not None:

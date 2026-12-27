@@ -8,6 +8,7 @@ from src.ocr_telemetry import (
     _postprocess_clip_gps_series,
     disambiguate_b_speed_series,
     parse_osd_text,
+    sanitize_gps_series,
     smooth_speed_series,
 )
 
@@ -113,3 +114,35 @@ def test_glued_tokens_and_gps_degree_prefix_recovery() -> None:
     cleaned = smooth_speed_series([0.0, 1.0, 2.0, 3.0, 4.0], [35.0, 39.0, 145.0, 47.0, 51.0])
     assert cleaned[0] == 35.0 and cleaned[1] == 39.0 and cleaned[3] == 47.0 and cleaned[4] == 51.0
     assert cleaned[2] is not None and math.isclose(cleaned[2], 43.0, abs_tol=1.0)
+
+
+def test_gps_sanitizer_repairs_068_prefix_and_55mps_velocity_glitches() -> None:
+    """Repair 0.68xxxx majority glare rows in India and reject/interpolate >55 m/s 1-2 frame digit glitches."""
+    ts = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    # Majority of clip has 0.6876xx (>50% washed out `28.`), plus a 1-frame >300 m/s digit flip at t=4.0 (`28.691500`)
+    raw_lats = [0.687600, None, 0.687630, 28.687645, 28.691500, 28.687675, 0.687690]
+    raw_lons = [77.537800, 77.537880, None, 77.538040, 77.538120, 77.538200, 77.538280]
+    raw_txts = [
+        "CP PLUS 2026/06/23 10:59:25 14o.687600 E77537800 25KM/H",
+        "CP PLUS 2026/06/23 10:59:26 m o.687615 175537880 25KM/H",
+        "CP PLUS 2026/06/23 10:59:27 12o. 687630 727.537960 25KM/H",
+        "CP PLUS 2026/06/23 10:59:28 N 28.687645 E 77.538040 25KM/H",
+        "CP PLUS 2026/06/23 10:59:29 N 28.691500 E 77.538120 25KM/H",
+        "CP PLUS 2026/06/23 10:59:30 N 28.687675 E 77.538200 25KM/H",
+        "CP PLUS 2026/06/23 10:59:31 no.687690 E 77.538280 25KM/H",
+    ]
+    speeds = [25.0] * 7
+    c_lats, c_lons, n_pref, n_vel = sanitize_gps_series(
+        timestamps_s=ts,
+        lats=raw_lats,
+        lons=raw_lons,
+        speeds_kmh=speeds,
+        raw_texts=raw_txts,
+    )
+    assert n_pref >= 4
+    assert n_vel >= 1
+    exp_lats = [28.687600, 28.687615, 28.687630, 28.687645, 28.687660, 28.687675, 28.687690]
+    exp_lons = [77.537800, 77.537880, 77.537960, 77.538040, 77.538120, 77.538200, 77.538280]
+    for la, ela, lo, elo in zip(c_lats, exp_lats, c_lons, exp_lons):
+        assert la is not None and math.isclose(la, ela, abs_tol=1e-5)
+        assert lo is not None and math.isclose(lo, elo, abs_tol=1e-5)

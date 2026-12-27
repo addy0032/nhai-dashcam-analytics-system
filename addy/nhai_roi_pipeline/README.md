@@ -14,10 +14,10 @@ Module 1 of the NHAI Highway Asset & Defect Detection system. Calibrates metric 
 | **Core Geometry** | `src/geometry.py` | Pinhole + COLMAP/OpenCV `simple_radial` (`k1`) projection, roll-tilted horizon, strict `Z(v_vp+) -> +inf` sign convention, crown-focused on-GPU 3D gravity rotation, sliced hybrid BEV IRC lane-width meter, horizon-anchored C1 PCHIP spline, vectorized NumPy COCO RLE & polygons, `assert_strict_iso_monotonicity`, and `build_ignore_mask(roi_dict, z_max_m)`. |
 | **Hardware Video I/O** | `src/video_io.py` | Packet-filtered IDR keyframe + planar `YUV420p -> BGR` 1-Hz OSD slicer (~0.95 s per 300 s clip, auto-falling back to even-aligned FFmpeg NVDEC `-vf fps=1,crop=...`), keyframe-snapped 2-frame flow-pair reader (`snap_to_keyframe=True`), and same-GOP forward PyAV burst decoding with exact PTS timestamps (`actual_dt_s`). |
 | **Module 1: GPU OSD OCR** | `src/ocr_telemetry.py` | WDDM-safe `onnxruntime-gpu` (`CUDAExecutionProvider`, fixed `16×3×48×384` CRNN batch, `384 MB` cap, `torch`-first Windows DLL guard) + 3-frame probe. Zero-DBNet 3-sub-crop CP-F86C slicer (`Timestamp`, `GPS`, `Speed`), analytical `+1.0 s` clock lock, high-gamma (`gamma=3.0` + `7×7` `tophat+blackhat`) white-bonnet glare glyph isolation, glued/dotless GPS parser + clip-median degree-prefix recovery + `<= 3 s` gap interpolation, field-specific `'B'` (`8` in TS/GPS; temporal `8x` vs. `3x` disambiguation in Speed), spike-only `|dv/dt| < 15 km/h/s` cleaner, and `<clip>_telemetry.csv` export. |
-| **Module 2: Video Mode (Pathway A)** | `src/video_calibrator.py` | Async producer-consumer pipeline: 36 keyframe-snapped DIS optical-flow pairs (`960w`, bottom-28% ROI median slicing) + edge-persistence/`|med_vy|` convex-arch striped-hood masking + CIE Lab road-color transparency veto; 1-frame `Mask2Former` (`road_corridor_mask`, `v_road_apex`, `lane_marking_mask`, striped-bonnet protection); batched `GeoCalib` (`k1 ∈ [-0.068, -0.015]` on `cp_f86c`) + canonical-1280w RANSAC VP; transverse-Sobel & isotropy-gated (`minEigThreshold=1e-3`, `<= 24 m`) pitch-compensated chained pyramidal LK `h_cam` solver + BEV/`UniDepthV2` multi-cue cross-check + hilly spline mode (`curv_dev >= 0.11` flat / `>= 0.07` low-VP). |
+| **Module 2: Video Mode (Pathway A)** | `src/video_calibrator.py`, `src/ego_sam2.py` | Async producer-consumer pipeline: 36 keyframe-snapped DIS optical-flow pairs (`960w`, bottom-28% ROI median slicing) → **Meta `SAM 2.1` (`facebook/sam2.1-hiera-base-plus`, FP16)** flow-shear prompted hood segmentation (plus `Sam2VideoModel` per-session cross-clip visual memory for parked/micro/glare-outlier clips); 1-frame `Mask2Former` (`road_corridor_mask`, `v_road_apex`, `lane_marking_mask`); batched `GeoCalib` (`k1 ∈ [-0.068, -0.015]` on `cp_f86c`) + canonical-1280w RANSAC VP; transverse-Sobel & isotropy-gated (`minEigThreshold=1e-3`, `<= 24 m`) pitch-compensated chained pyramidal LK `h_cam` solver + BEV/`UniDepthV2` multi-cue cross-check + hilly spline mode (`curv_dev >= 0.11` flat / `>= 0.07` low-VP). |
 | **Module 3: Single-Image Mode (Pathway B)** | `src/image_calibrator.py` | Batched persistent-GPU pipeline (`--batch-size 32`, 2-worker CPU prefetch): OSD check → `Mask2Former` (`B=6`, `Ego Vehicle` + bottom-12% bonnet slivers + unobstructed `Road`/`Lane Marking`) → `GeoCalib` (`B=16`) + curved-kerb/traffic-safe road-apex RANSAC VP (`12/2`) → heavy-occlusion planar fallback → on-GPU `Pinhole(K_inf)`-conditioned `UniDepthV2` (`B=4`, `res=9`, crown-focused `10–18 m` `h_cam`, single-pass BEV smooth ramp `[4.05, 4.40 m]`, `[9–18 m]` alignment, flat-road planar snap, and hilly tangent-blended spline). |
 | **Module 4: Export & QA** | `src/roi_exporter.py` | Standardized JSON schema + `roi_manifest.json`, two-pass collision-free transparent PNG (fast zlib level 1) & vector SVG guide overlays (`9m, 10m, 15m, 20m, 25m, 35m, 45m`), auto-sized HUD composite previews, CVAT for Images 1.1 XML (`export_cvat_guides`), `build_ignore_mask`, and self-contained `qa_report.html`. |
-| **CLI** | `src/cli.py` | Unified `video` and `images` subcommands with `--camera-profile auto|cp_f86c|unknown`, `--overlays qa-only|all|none` (default `qa-only`), `--resume`, `--non-planar`, `--batch-size`, constant-RAM base64 QA gallery (`<= 60` items), nested-directory stem collision protection, and per-clip / per-chunk fault isolation. |
+| **CLI** | `src/cli.py` | Unified `video`, `images`, and `refresh-ego-masks` subcommands with `--camera-profile auto|cp_f86c|unknown`, `--overlays qa-only|all|none` (default `qa-only`), `--resume`, `--non-planar`, `--inherit-session-physics`, `--batch-size`, constant-RAM base64 QA gallery (`<= 60` items), nested-directory stem collision protection, and per-clip / per-chunk fault isolation. |
 
 ---
 
@@ -72,6 +72,15 @@ uv run python -m src.cli images `
   --batch-size 32 `
   --overlays qa-only `
   --resume
+```
+
+### In-Place `SAM 2.1` Ego-Mask & Session-Physics Refresh (No OCR / Re-Calibration)
+```powershell
+cd c:\Data\freelance\nhai-dashcam-analytics-system\addy\nhai_roi_pipeline
+uv run python -m src.cli refresh-ego-masks `
+  --input outputs\videos_full `
+  --overlays all `
+  --inherit-session-physics
 ```
 
 ---

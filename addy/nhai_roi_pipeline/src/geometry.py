@@ -150,6 +150,21 @@ def distort_pixels(u: np.ndarray, v: np.ndarray, K: CameraIntrinsics) -> tuple[n
     return K.cx + K.fx * x_d, K.cy + K.fy * y_d
 
 
+def _longest_contiguous_true_run(mask_1d: np.ndarray) -> tuple[int, int] | None:
+    """Return (start_idx, end_idx_exclusive) of the longest contiguous True run in a 1D bool array."""
+    if mask_1d.size == 0 or not np.any(mask_1d):
+        return None
+    padded = np.concatenate(([False], mask_1d, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    lengths = ends - starts
+    best = int(np.argmax(lengths))
+    if int(lengths[best]) < 2:
+        return None
+    return int(starts[best]), int(ends[best])
+
+
 @dataclass
 class PlanarRoadGeometry:
     """Exact 3D-to-2D and 2D-to-3D flat-road camera model with roll, pitch, yaw, and radial k1."""
@@ -299,18 +314,21 @@ class PlanarRoadGeometry:
         X_samples = np.linspace(-max_lat, max_lat, num_points * 4)
         u_proj, v_proj, valid = self.ground_to_pixel(X_samples, np.full_like(X_samples, z_m), apply_distortion=True)
 
-        in_frame = (
+        # Interpolate across ALL in-FOV front-of-camera points BEFORE vertical [0, H-1] clipping!
+        # Filtering v <= H-1 before np.interp would linearly bridge a straight secant chord across an
+        # off-screen bottom valley (e.g. negative roll + negative k1 at 4m), cutting above 5m's curve.
+        in_x = (
             valid
-            & (u_proj >= -0.05 * K.width)
-            & (u_proj <= 1.05 * K.width)
-            & (v_proj >= 0.0)
-            & (v_proj <= K.height - 1.0)
+            & np.isfinite(u_proj)
+            & np.isfinite(v_proj)
+            & (u_proj >= -0.10 * K.width)
+            & (u_proj <= 1.10 * K.width)
         )
-        if np.count_nonzero(in_frame) < 2:
+        if np.count_nonzero(in_x) < 2:
             return []
 
-        u_f = u_proj[in_frame]
-        v_f = v_proj[in_frame]
+        u_f = u_proj[in_x]
+        v_f = v_proj[in_x]
         order = np.argsort(u_f)
         u_f = u_f[order]
         v_f = v_f[order]
@@ -322,9 +340,16 @@ class PlanarRoadGeometry:
 
         u_grid = np.linspace(u_min, u_max, num_points)
         v_grid = np.interp(u_grid, u_f, v_f)
-        v_grid = np.clip(v_grid, 0.0, float(K.height - 1))
 
-        return [[round(float(ui), 2), round(float(vi), 2)] for ui, vi in zip(u_grid, v_grid)]
+        in_y = (v_grid >= 0.0) & (v_grid <= float(K.height - 1))
+        run = _longest_contiguous_true_run(in_y)
+        if run is None:
+            return []
+        s_i, e_i = run
+        return [
+            [round(float(ui), 2), round(float(vi), 2)]
+            for ui, vi in zip(u_grid[s_i:e_i], v_grid[s_i:e_i])
+        ]
 
     def all_iso_distance_polylines(
         self,
@@ -705,13 +730,16 @@ def fit_horizon_anchored_iso_polylines(
             v_min_allowed = np.maximum(v_min_allowed, prev_v_grid + 0.25)
         v_line = np.maximum(v_line, v_min_allowed)
 
-        # Keep only segments inside vertical frame bounds [0, H-1]
+        # Keep ONLY the single longest contiguous in-frame vertical run (never bridge across off-screen bottom valleys)
         in_y = (v_line >= 0.0) & (v_line <= H - 1.0)
-        if np.count_nonzero(in_y) < 2:
+        run = _longest_contiguous_true_run(in_y)
+        if run is None:
             out[key] = []
+            prev_v_grid = v_line
             continue
 
-        pts = [[round(float(ui), 2), round(float(vi), 2)] for ui, vi, ok in zip(u_grid, v_line, in_y) if ok]
+        s_i, e_i = run
+        pts = [[round(float(ui), 2), round(float(vi), 2)] for ui, vi in zip(u_grid[s_i:e_i], v_line[s_i:e_i])]
         out[key] = pts
         prev_v_grid = v_line
 

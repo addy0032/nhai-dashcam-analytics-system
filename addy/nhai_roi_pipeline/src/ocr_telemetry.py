@@ -1051,6 +1051,343 @@ def _osd_ts_to_unix(osd_ts: str | None) -> tuple[int, str] | None:
     return None
 
 
+_RE_RAW_FRAC_CAND = re.compile(rf"(?:[\.\-:;/,\s]|^)({_D_CLS}{{5,6}})(?!{_D_CLS})")
+_RE_RAW_GLUED89_CAND = re.compile(rf"({_D_CLS}{{8,9}})")
+
+
+def _extract_raw_text_frac_candidates(raw_text: str) -> list[float]:
+    """Extract 5-6 digit fractional candidates `0.xxxxxx` from glare-corrupted OSD raw text."""
+    if not raw_text:
+        return []
+    w = re.sub(r"(?i)CP[\s\-_]*PLUS", " ", raw_text)
+    m_ts = _RE_TS_YMD.search(w) or _RE_TS_DMY.search(w)
+    if m_ts:
+        w = _blank_span(w, m_ts.span())
+    # Strip trailing speed token so speed digits never appear as fractional GPS candidates
+    w = re.sub(r"\b\d{1,3}\s*[Kk][MmA-Za-z0-9/\\\|]{0,5}\s*$", " ", w)
+
+    cands: list[float] = []
+    for m in _RE_RAW_FRAC_CAND.finditer(w):
+        dig = _repair_numeric_token(m.group(1))
+        if dig.isdigit() and len(dig) in (5, 6):
+            cands.append(float(f"0.{dig}"))
+    for m in _RE_RAW_GLUED89_CAND.finditer(w):
+        dig = _repair_numeric_token(m.group(1))
+        if dig.isdigit() and len(dig) >= 7:
+            cands.append(float(f"0.{dig[-6:]}"))
+    return cands
+
+
+def _gps_ground_dist_m(lat1: float, lon1: float, lat2: float, lon2: float, cos_lat: float) -> float:
+    dlat_m = (lat2 - lat1) * 111320.0
+    dlon_m = (lon2 - lon1) * 111320.0 * cos_lat
+    return math.hypot(dlat_m, dlon_m)
+
+
+def sanitize_gps_series(
+    timestamps_s: list[float],
+    lats: list[float | None],
+    lons: list[float | None],
+    speeds_kmh: list[float | None] | None = None,
+    raw_texts: list[str] | None = None,
+    lat_fracs: list[float | None] | None = None,
+    lon_fracs: list[float | None] | None = None,
+    probe_lat: float | None = None,
+    probe_lon: float | None = None,
+    session_med_lat: float | None = None,
+    session_med_lon: float | None = None,
+    max_gps_speed_mps: float = 55.0,
+) -> tuple[list[float | None], list[float | None], int, int]:
+    """Sanitize a 1 Hz GPS series: repair Indian degree prefixes & reject/interpolate `>55 m/s` glitches.
+
+    Returns `(clean_lats, clean_lons, n_prefix_repaired, n_velocity_glitches_fixed)`.
+    """
+    n = len(timestamps_s)
+    if n == 0:
+        return [], [], 0, 0
+
+    ts = np.asarray(timestamps_s, dtype=np.float64)
+    la_arr = np.array([float(v) if v is not None else np.nan for v in lats], dtype=np.float64)
+    lo_arr = np.array([float(v) if v is not None else np.nan for v in lons], dtype=np.float64)
+
+    def _dominant_median(
+        arr: np.ndarray,
+        probe_v: float | None,
+        sess_v: float | None,
+        india_bounds: tuple[float, float],
+    ) -> tuple[float | None, bool]:
+        fin = arr[np.isfinite(arr)]
+        lo_b, hi_b = india_bounds
+        in_india = fin[(fin >= lo_b) & (fin <= hi_b)]
+        if sess_v is not None and lo_b <= float(sess_v) <= hi_b:
+            near_sess = in_india[np.abs(in_india - float(sess_v)) <= 1.5]
+            if near_sess.size >= 2:
+                return float(np.median(near_sess)), True
+            return float(sess_v), True
+        if in_india.size >= 2:
+            degs = np.round(in_india).astype(int)
+            uniq_d, cnt_d = np.unique(degs, return_counts=True)
+            dom_d = int(uniq_d[int(np.argmax(cnt_d))])
+            cl = in_india[np.abs(in_india - dom_d) <= 1.5]
+            return float(np.median(cl if cl.size > 0 else in_india)), True
+        if in_india.size == 1:
+            return float(in_india[0]), True
+        if probe_v is not None and lo_b <= float(probe_v) <= hi_b:
+            return float(probe_v), True
+        if fin.size >= 3:
+            degs = np.round(fin).astype(int)
+            uniq_d, cnt_d = np.unique(degs, return_counts=True)
+            dom_d = int(uniq_d[int(np.argmax(cnt_d))])
+            cl = fin[np.abs(fin - dom_d) <= 1.5]
+            return float(np.median(cl if cl.size > 0 else fin)), False
+        if fin.size >= 1:
+            return float(np.median(fin)), False
+        if probe_v is not None:
+            return float(probe_v), False
+        return None, False
+
+    med_lat, lat_india = _dominant_median(la_arr, probe_lat, session_med_lat, (8.0, 37.0))
+    med_lon, lon_india = _dominant_median(lo_arr, probe_lon, session_med_lon, (68.0, 98.0))
+
+    raw_fracs_per_row: list[list[float]] = (
+        [_extract_raw_text_frac_candidates(rt) for rt in raw_texts] if raw_texts is not None else [[] for _ in range(n)]
+    )
+
+    n_prefix_rep = 0
+
+    def _repair_coord_prefixes(
+        arr: np.ndarray,
+        fracs_opt: list[float | None] | None,
+        med_c: float | None,
+        is_india: bool,
+        india_bounds: tuple[float, float],
+        max_abs: float,
+        forbidden_fracs: list[float | None] | None = None,
+    ) -> np.ndarray:
+        nonlocal n_prefix_rep
+        if med_c is None:
+            return arr
+        out_c = arr.copy()
+        base_deg = int(math.floor(abs(med_c)))
+        sign_m = -1.0 if med_c < 0 else 1.0
+        # A 5-minute clip at 110 km/h spans <= 9.2 km (~0.083 deg), so >0.12 deg is always an integer/shift glitch
+        good_idx = np.flatnonzero(np.isfinite(out_c) & (np.abs(out_c - med_c) <= 0.12))
+
+        for i in range(n):
+            val_i = out_c[i]
+            if np.isfinite(val_i) and abs(val_i - med_c) <= 0.12:
+                continue
+
+            # Determine local reference coordinate (nearest clean sample within +/-45 s, else clip/session median)
+            ref_val = med_c
+            has_local_ref = False
+            if good_idx.size > 0:
+                nk = int(good_idx[int(np.argmin(np.abs(ts[good_idx] - ts[i])))])
+                if abs(ts[nk] - ts[i]) <= 45.0:
+                    ref_val = float(out_c[nk])
+                    has_local_ref = True
+
+            forb_f = forbidden_fracs[i] if (forbidden_fracs is not None and i < len(forbidden_fracs)) else None
+            frac_cands: list[tuple[float, float]] = []  # (frac_0_to_1, max_allowed_deg_tol)
+            if np.isfinite(val_i):
+                # e.g., `0.687604 -> 28.687604`, `20.700662 -> 28.700662`, `8.687604 -> 28.687604`
+                fc = abs(float(val_i)) - math.floor(abs(float(val_i)))
+                if fc > 1e-6 and (forb_f is None or abs(fc - forb_f) > 1e-6):
+                    frac_cands.append((fc, 0.05))
+                out_c[i] = np.nan
+            if fracs_opt is not None and i < len(fracs_opt) and fracs_opt[i] is not None:
+                fc_o = abs(float(fracs_opt[i]))
+                if forb_f is None or abs(fc_o - forb_f) > 1e-6:
+                    frac_cands.append((fc_o, 0.05))
+            if is_india and raw_fracs_per_row[i]:
+                tol_raw = 0.015 if has_local_ref else 0.025
+                for rfc in raw_fracs_per_row[i]:
+                    if forb_f is not None and abs(rfc - forb_f) <= 1e-6:
+                        continue
+                    frac_cands.append((rfc, tol_raw))
+
+            best_val: float | None = None
+            best_err = 1e9
+            for fc, tol_deg in frac_cands:
+                if not (0.0 < fc < 1.0):
+                    continue
+                for d_try in (base_deg - 1, base_deg, base_deg + 1):
+                    if d_try < 0:
+                        continue
+                    cand = sign_m * (float(d_try) + fc)
+                    if is_india and not (india_bounds[0] <= cand <= india_bounds[1]):
+                        continue
+                    if abs(cand) > max_abs:
+                        continue
+                    err = abs(cand - ref_val)
+                    if err <= tol_deg and err < best_err:
+                        best_err = err
+                        best_val = cand
+
+            if best_val is not None:
+                out_c[i] = round(best_val, 6)
+                n_prefix_rep += 1
+            elif np.isfinite(out_c[i]):
+                out_c[i] = np.nan
+
+        return out_c
+
+    la_arr = _repair_coord_prefixes(la_arr, lat_fracs, med_lat, lat_india, (8.0, 37.0), 90.0)
+    used_lat_fracs: list[float | None] = [
+        (abs(float(la_arr[i])) - math.floor(abs(float(la_arr[i])))) if np.isfinite(la_arr[i]) else None
+        for i in range(n)
+    ]
+    lo_arr = _repair_coord_prefixes(
+        lo_arr, lon_fracs, med_lon, lon_india, (68.0, 98.0), 180.0, forbidden_fracs=used_lat_fracs
+    )
+
+    # Step 2: Reject isolated 1-4 frame GPS OCR digit glitches (`> 55 m/s` ground velocity while OSD speed is normal)
+    n_vel_fixed = 0
+    cos_lat = math.cos(math.radians(med_lat if med_lat is not None else 28.5))
+
+    def _row_v_cap(idx: int) -> float:
+        if speeds_kmh is not None and idx < len(speeds_kmh) and speeds_kmh[idx] is not None:
+            sp = float(speeds_kmh[idx])
+            if sp > 155.0:
+                return max(max_gps_speed_mps, (sp / 3.6) * 1.5)
+        return max_gps_speed_mps
+
+    # 2A. Per-coordinate 1D consecutive velocity bridge pass (works even when the other coordinate is blank!)
+    for coord_arr, scale_m in ((la_arr, 111320.0), (lo_arr, 111320.0 * cos_lat)):
+        for _pass1d in range(4):
+            ok1 = np.flatnonzero(np.isfinite(coord_arr))
+            if ok1.size < 2:
+                break
+            changed1 = False
+            p = 0
+            m1 = int(ok1.size)
+            while p < m1 - 1:
+                i0 = int(ok1[p])
+                i1 = int(ok1[p + 1])
+                dt = max(0.2, float(ts[i1] - ts[i0]))
+                v1 = abs(coord_arr[i1] - coord_arr[i0]) * scale_m / dt
+                v_lim = max(_row_v_cap(i0), _row_v_cap(i1))
+                if v1 <= v_lim:
+                    p += 1
+                    continue
+                if p == 0 and m1 >= 3:
+                    i2 = int(ok1[2])
+                    if abs(coord_arr[i2] - coord_arr[i1]) * scale_m / max(0.2, float(ts[i2] - ts[i1])) <= v_lim:
+                        coord_arr[i0] = np.nan
+                        n_vel_fixed += 1
+                        changed1 = True
+                        break
+                bridged1 = False
+                for step in range(2, 8):
+                    if p + step < m1:
+                        ik = int(ok1[p + step])
+                        dt_b = max(0.2, float(ts[ik] - ts[i0]))
+                        if dt_b <= 90.0 and (abs(coord_arr[ik] - coord_arr[i0]) * scale_m / dt_b) <= v_lim:
+                            for g_pos in range(p + 1, p + step):
+                                coord_arr[int(ok1[g_pos])] = np.nan
+                                n_vel_fixed += 1
+                            bridged1 = True
+                            changed1 = True
+                            p += step
+                            break
+                if bridged1:
+                    continue
+                if p + 1 == m1 - 1:
+                    coord_arr[i1] = np.nan
+                    n_vel_fixed += 1
+                    changed1 = True
+                    break
+                # Fallback: drop whichever of (i0, i1) is farther from the clip's median coordinate
+                med_here = float(np.nanmedian(coord_arr))
+                drop_idx = i1 if abs(coord_arr[i1] - med_here) >= abs(coord_arr[i0] - med_here) else i0
+                coord_arr[drop_idx] = np.nan
+                n_vel_fixed += 1
+                changed1 = True
+                break
+            if not changed1:
+                break
+
+    # 2B. Consecutive 2D ground-velocity bridge pass (rejects 1-3 frame glitches > 55 m/s)
+    for _pass in range(3):
+        both_ok = np.flatnonzero(np.isfinite(la_arr) & np.isfinite(lo_arr))
+        if both_ok.size < 2:
+            break
+        changed = False
+        p = 0
+        m_len = int(both_ok.size)
+        while p < m_len - 1:
+            i0 = int(both_ok[p])
+            i1 = int(both_ok[p + 1])
+            dt = max(0.2, float(ts[i1] - ts[i0]))
+            v_step = _gps_ground_dist_m(la_arr[i0], lo_arr[i0], la_arr[i1], lo_arr[i1], cos_lat) / dt
+            v_lim = max(_row_v_cap(i0), _row_v_cap(i1))
+            if v_step <= v_lim:
+                p += 1
+                continue
+
+            # Check if first frame i0 itself is a boundary glitch
+            if p == 0 and m_len >= 3:
+                i2 = int(both_ok[2])
+                dt12 = max(0.2, float(ts[i2] - ts[i1]))
+                v12 = _gps_ground_dist_m(la_arr[i1], lo_arr[i1], la_arr[i2], lo_arr[i2], cos_lat) / dt12
+                if v12 <= v_lim:
+                    la_arr[i0] = np.nan
+                    lo_arr[i0] = np.nan
+                    n_vel_fixed += 1
+                    changed = True
+                    break
+
+            # Try bridging across 1, 2, or 3 glitch samples from clean anchor i0
+            bridged = False
+            for step in (2, 3, 4):
+                if p + step < m_len:
+                    ik = int(both_ok[p + step])
+                    dt_b = max(0.2, float(ts[ik] - ts[i0]))
+                    if dt_b <= 15.0:
+                        vb = _gps_ground_dist_m(la_arr[i0], lo_arr[i0], la_arr[ik], lo_arr[ik], cos_lat) / dt_b
+                        if vb <= v_lim:
+                            for g_pos in range(p + 1, p + step):
+                                ig = int(both_ok[g_pos])
+                                la_arr[ig] = np.nan
+                                lo_arr[ig] = np.nan
+                                n_vel_fixed += 1
+                            bridged = True
+                            changed = True
+                            p += step
+                            break
+            if bridged:
+                continue
+
+            # Trailing boundary glitch at end of series
+            if p + 1 == m_len - 1:
+                la_arr[i1] = np.nan
+                lo_arr[i1] = np.nan
+                n_vel_fixed += 1
+                changed = True
+                break
+            p += 1
+        if not changed:
+            break
+
+    # Step 3: Linearly interpolate short gaps (<= 4.5 s between clean flanking anchors with velocity <= 55 m/s)
+    for coord_arr, max_deg_rate in ((la_arr, max_gps_speed_mps / 111320.0), (lo_arr, max_gps_speed_mps / max(20000.0, 111320.0 * cos_lat))):
+        valid_fin = np.flatnonzero(np.isfinite(coord_arr))
+        if valid_fin.size >= 2:
+            for k in range(valid_fin.size - 1):
+                i0 = int(valid_fin[k])
+                i1 = int(valid_fin[k + 1])
+                dt_span = float(ts[i1] - ts[i0])
+                if (i1 - i0) > 1 and 0.0 < dt_span <= 4.65:
+                    if abs(coord_arr[i1] - coord_arr[i0]) / dt_span <= max_deg_rate * 1.15:
+                        for m_i in range(i0 + 1, i1):
+                            w = float(ts[m_i] - ts[i0]) / dt_span
+                            coord_arr[m_i] = (1.0 - w) * coord_arr[i0] + w * coord_arr[i1]
+
+    out_lats = [round(float(v), 6) if np.isfinite(v) else None for v in la_arr]
+    out_lons = [round(float(v), 6) if np.isfinite(v) else None for v in lo_arr]
+    return out_lats, out_lons, n_prefix_rep, n_vel_fixed
+
+
 def _postprocess_clip_gps_series(
     timestamps_s: list[float],
     lats: list[float | None],
@@ -1059,97 +1396,144 @@ def _postprocess_clip_gps_series(
     lon_fracs: list[float | None],
     probe_lat: float | None = None,
     probe_lon: float | None = None,
+    speeds_kmh: list[float | None] | None = None,
+    raw_texts: list[str] | None = None,
 ) -> tuple[list[float | None], list[float | None]]:
-    """Recover glare-washed GPS degree prefixes (`N   632502` -> `28.632502`), reject glitches & interpolate `<= 3 s` gaps."""
-
-    def _clean_single_coord(
-        vals: list[float | None],
-        fracs: list[float | None],
-        probe_val: float | None,
-        max_abs: float,
-    ) -> list[float | None]:
-        n = len(vals)
-        if n == 0:
-            return []
-        ts = np.asarray(timestamps_s, dtype=np.float64)
-        arr = np.array([float(v) if v is not None else np.nan for v in vals], dtype=np.float64)
-
-        # Anchor clip median from valid readings (filtering gross wrong-decade single-digit washouts like 8.63 vs 28.63)
-        finite_vals = arr[np.isfinite(arr)]
-        med_coord: float | None = None
-        if finite_vals.size >= 3:
-            # Cluster around mode of integer degree to prevent 8.63 from skewing 28.63 median
-            degs = np.round(finite_vals).astype(int)
-            uniq_d, counts_d = np.unique(degs, return_counts=True)
-            dom_deg = int(uniq_d[int(np.argmax(counts_d))])
-            in_cluster = finite_vals[np.abs(finite_vals - dom_deg) <= 1.5]
-            med_coord = float(np.median(in_cluster if in_cluster.size > 0 else finite_vals))
-        elif finite_vals.size >= 1:
-            med_coord = float(np.median(finite_vals))
-        elif probe_val is not None:
-            med_coord = float(probe_val)
-
-        # Step 1: Recover missing or single-digit-washed integer degree prefixes (`|cand - ref| < 0.05 deg`)
-        if med_coord is not None:
-            base_deg = int(math.floor(abs(med_coord)))
-            sign_med = -1.0 if med_coord < 0 else 1.0
-            valid_indices = np.flatnonzero(np.isfinite(arr) & (np.abs(arr - med_coord) < 0.25))
-
-            for i in range(n):
-                frac_cand: float | None = None
-                if np.isnan(arr[i]) and fracs[i] is not None:
-                    frac_cand = abs(float(fracs[i]))
-                elif np.isfinite(arr[i]) and abs(arr[i] - med_coord) >= 0.50:
-                    # Partial integer-degree glare washout (e.g. `N 8.632502` instead of `N 28.632502`)
-                    frac_cand = abs(float(arr[i])) - math.floor(abs(float(arr[i])))
-                    arr[i] = np.nan
-
-                if frac_cand is not None and 0.0 <= frac_cand < 1.0:
-                    ref_val = med_coord
-                    if valid_indices.size > 0:
-                        nearest_k = int(valid_indices[int(np.argmin(np.abs(ts[valid_indices] - ts[i])))])
-                        if abs(ts[nearest_k] - ts[i]) <= 30.0:
-                            ref_val = float(arr[nearest_k])
-                    best_c: float | None = None
-                    best_err = 1e9
-                    for d_try in (base_deg - 1, base_deg, base_deg + 1):
-                        if d_try < 0:
-                            continue
-                        cand = sign_med * (float(d_try) + frac_cand)
-                        err = abs(cand - ref_val)
-                        if err < best_err and abs(cand) <= max_abs:
-                            best_err = err
-                            best_c = cand
-                    if best_c is not None and best_err < 0.05:
-                        arr[i] = round(best_c, 6)
-
-        # Step 2: Reject isolated single-frame OCR coordinate glitches (> 0.008 deg ~ 880 m from local +/-4s median)
-        for i in range(n):
-            if not np.isfinite(arr[i]):
-                continue
-            lo = max(0, i - 4)
-            hi = min(n, i + 5)
-            nb = [arr[j] for j in range(lo, hi) if j != i and np.isfinite(arr[j])]
-            if len(nb) >= 2 and abs(arr[i] - float(np.median(nb))) > 0.008:
-                arr[i] = np.nan
-
-        # Step 3: Linearly interpolate short <= 3.0 s GPS gaps (gap span between flanking valid anchors <= 4.1 s)
-        valid_fin = np.flatnonzero(np.isfinite(arr))
-        if valid_fin.size >= 2:
-            for k in range(valid_fin.size - 1):
-                i0 = int(valid_fin[k])
-                i1 = int(valid_fin[k + 1])
-                if (i1 - i0) > 1 and 0.0 < float(ts[i1] - ts[i0]) <= 4.15:
-                    dt_span = float(ts[i1] - ts[i0])
-                    for m in range(i0 + 1, i1):
-                        w = float(ts[m] - ts[i0]) / dt_span
-                        arr[m] = (1.0 - w) * arr[i0] + w * arr[i1]
-
-        return [round(float(v), 6) if np.isfinite(v) else None for v in arr]
-
-    clean_lats = _clean_single_coord(lats, lat_fracs, probe_lat, max_abs=90.0)
-    clean_lons = _clean_single_coord(lons, lon_fracs, probe_lon, max_abs=180.0)
+    """Recover glare-washed GPS degree prefixes (`0.68xxxx`/`N 632502` -> `28.xxxxxx`) & reject `>55 m/s` glitches."""
+    clean_lats, clean_lons, _, _ = sanitize_gps_series(
+        timestamps_s=timestamps_s,
+        lats=lats,
+        lons=lons,
+        speeds_kmh=speeds_kmh,
+        raw_texts=raw_texts,
+        lat_fracs=lat_fracs,
+        lon_fracs=lon_fracs,
+        probe_lat=probe_lat,
+        probe_lon=probe_lon,
+    )
     return clean_lats, clean_lons
+
+
+def sanitize_telemetry_csv_directory(
+    out_dir: Path | str,
+    max_gps_speed_mps: float = 55.0,
+) -> dict[str, int]:
+    """In-place GPS degree-prefix repair + `>55 m/s` velocity-jump sanitizer across all `*_telemetry.csv` files."""
+    import json
+    from collections import defaultdict
+
+    root = Path(out_dir)
+    csv_files = sorted(root.glob("*_telemetry.csv"))
+    if not csv_files:
+        return {"csv_count": 0, "rows": 0, "prefix_repaired": 0, "velocity_glitches_fixed": 0}
+
+    # Group clips by (stretch, date) session using sibling *_calibration.json so 100%-glare clips inherit session degree
+    session_by_stem: dict[str, tuple[str, str]] = {}
+    session_india_lats: dict[tuple[str, str], list[float]] = defaultdict(list)
+    session_india_lons: dict[tuple[str, str], list[float]] = defaultdict(list)
+
+    for cp in csv_files:
+        stem = cp.name.replace("_telemetry.csv", "")
+        cal_p = root / f"{stem}_calibration.json"
+        skey = ("default", "unknown")
+        if cal_p.exists():
+            try:
+                d = json.loads(cal_p.read_text(encoding="utf-8"))
+                src = str(d.get("source_path") or d.get("relative_path") or "").replace("\\", "/")
+                m = re.search(r"week_\d+_[^/]+/([^/]+)/([^/]+)/(\d{4}-\d{2}-\d{2})/", src)
+                if m:
+                    skey = (f"{m.group(1)[:28]}/{m.group(2)}", m.group(3))
+            except Exception:
+                pass
+        session_by_stem[stem] = skey
+        with cp.open("r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                ls, los = row.get("lat", ""), row.get("lon", "")
+                if ls:
+                    try:
+                        v = float(ls)
+                        if 8.0 <= v <= 37.0:
+                            session_india_lats[skey].append(v)
+                    except ValueError:
+                        pass
+                if los:
+                    try:
+                        v = float(los)
+                        if 68.0 <= v <= 98.0:
+                            session_india_lons[skey].append(v)
+                    except ValueError:
+                        pass
+
+    sess_med_lat = {k: float(np.median(v)) for k, v in session_india_lats.items() if v}
+    sess_med_lon = {k: float(np.median(v)) for k, v in session_india_lons.items() if v}
+
+    total_rows = 0
+    total_prefix = 0
+    total_vel = 0
+
+    for cp in csv_files:
+        stem = cp.name.replace("_telemetry.csv", "")
+        skey = session_by_stem.get(stem, ("default", "unknown"))
+        with cp.open("r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        if not rows or not fieldnames:
+            continue
+
+        total_rows += len(rows)
+        ts_l = [float(r["timestamp_s"]) if r.get("timestamp_s") else float(idx) for idx, r in enumerate(rows)]
+        la_l = [float(r["lat"]) if r.get("lat", "") not in ("", "None", "nan") else None for r in rows]
+        lo_l = [float(r["lon"]) if r.get("lon", "") not in ("", "None", "nan") else None for r in rows]
+        sp_l = [float(r["speed_kmh"]) if r.get("speed_kmh", "") not in ("", "None", "nan") else None for r in rows]
+        rt_l = [str(r.get("raw_text", "")) for r in rows]
+
+        c_lats, c_lons, np_rep, nv_fix = sanitize_gps_series(
+            timestamps_s=ts_l,
+            lats=la_l,
+            lons=lo_l,
+            speeds_kmh=sp_l,
+            raw_texts=rt_l,
+            session_med_lat=sess_med_lat.get(skey),
+            session_med_lon=sess_med_lon.get(skey),
+            max_gps_speed_mps=max_gps_speed_mps,
+        )
+        total_prefix += np_rep
+        total_vel += nv_fix
+
+        with cp.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for r, la_new, lo_new in zip(rows, c_lats, c_lons):
+                r["lat"] = "" if la_new is None else la_new
+                r["lon"] = "" if lo_new is None else lo_new
+                writer.writerow(r)
+
+        # Keep sibling calibration JSON sample (lat, lon) synced if it was blank or had `0.68xxxx`
+        cal_p = root / f"{stem}_calibration.json"
+        if cal_p.exists():
+            try:
+                d = json.loads(cal_p.read_text(encoding="utf-8"))
+                osd_b = d.get("osd", {})
+                cur_la = osd_b.get("lat")
+                cur_lo = osd_b.get("lon")
+                valid_pairs_ll = [(la, lo) for la, lo in zip(c_lats, c_lons) if la is not None and lo is not None]
+                if valid_pairs_ll and (
+                    cur_la is None or cur_lo is None or float(cur_la) < 8.0 or float(cur_lo) < 68.0
+                ):
+                    mid_la, mid_lo = valid_pairs_ll[len(valid_pairs_ll) // 2]
+                    osd_b["lat"] = mid_la
+                    osd_b["lon"] = mid_lo
+                    cal_p.write_text(json.dumps(d, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    return {
+        "csv_count": len(csv_files),
+        "rows": total_rows,
+        "prefix_repaired": total_prefix,
+        "velocity_glitches_fixed": total_vel,
+    }
 
 
 def _extract_cp_f86c_stream_batched_gpu(
@@ -1369,9 +1753,10 @@ def _extract_cp_f86c_stream_batched_gpu(
         for k_pos, idx in enumerate(miss_spd2):
             _merge_spd(idx, p3_outs[n_mg2 + k_pos][0], p3_outs[n_mg2 + k_pos][1])
 
-    # ------------------------------------------------------------------
-    # C. Clip-Level GPS Degree-Prefix Recovery + Glitch Filter + `<= 3 s` Linear Gap Interpolation
-    # ------------------------------------------------------------------
+    # Disambiguate 'B'-containing speed tokens (`8x` vs `3x`) against neighboring non-ambiguous 1 Hz speeds
+    speeds = disambiguate_b_speed_series(speeds, spd_alts_b3, b_candidates_list=spd_b_cands)
+
+    # C. Clip-Level GPS Degree-Prefix Recovery + >55 m/s Velocity-Glitch Filter + Linear Gap Interpolation
     ts_list = [float(c[1]) for c in osd_crops]
     clean_lats, clean_lons = _postprocess_clip_gps_series(
         ts_list,
@@ -1381,10 +1766,9 @@ def _extract_cp_f86c_stream_batched_gpu(
         lon_fracs,
         probe_lat=osd_det.parsed.lat,
         probe_lon=osd_det.parsed.lon,
+        speeds_kmh=speeds,
+        raw_texts=gps_texts,
     )
-
-    # Disambiguate 'B'-containing speed tokens (`8x` vs `3x`) against neighboring non-ambiguous 1 Hz speeds
-    speeds = disambiguate_b_speed_series(speeds, spd_alts_b3, b_candidates_list=spd_b_cands)
 
     out_items: list[tuple[int, float, ParsedOSD]] = []
     for i in range(n):
@@ -1553,6 +1937,8 @@ def extract_video_telemetry(
                 [p.lon_frac_only for p in parsed_list],
                 probe_lat=osd_det.parsed.lat,
                 probe_lon=osd_det.parsed.lon,
+                speeds_kmh=raw_speeds,
+                raw_texts=[p.raw_text for p in parsed_list],
             )
             for i_p, p_item in enumerate(parsed_list):
                 p_item.lat = c_lats[i_p]

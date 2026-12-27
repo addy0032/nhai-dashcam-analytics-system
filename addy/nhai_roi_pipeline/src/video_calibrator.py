@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from .config import PipelineConfig
+from .ego_sam2 import segment_ego_hood_sam2
 from .geometry import (
     CameraIntrinsics,
     PlanarRoadGeometry,
@@ -88,6 +89,13 @@ class PreparedVideoCPUStage:
     rep_frame_bgr: np.ndarray
     cpu_time_s: float
     t_start: float
+    sam2_work_frames: list[np.ndarray] | None = None
+    sam2_med_vy: np.ndarray | None = None
+    sam2_med_mag: np.ndarray | None = None
+    sam2_bgr_med_strip: np.ndarray | None = None
+    sam2_temporal_std: np.ndarray | None = None
+    sam2_osd_work_mask: np.ndarray | None = None
+    sam2_dark_pillars_full: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +287,12 @@ def prepare_video_cpu_stage(
     valid_pairs = len(valid_grays)
     ego_work = np.zeros((work_h, work_w), dtype=np.uint8)
     hood_opaque_work = np.zeros((work_h, work_w), dtype=np.uint8)
+    dark_pillars_work = np.zeros((work_h, work_w), dtype=np.uint8)
+    sam2_med_vy: np.ndarray | None = None
+    sam2_med_mag: np.ndarray | None = None
+    sam2_bgr_med_strip: np.ndarray | None = None
+    sam2_temporal_std: np.ndarray | None = None
+    sam2_osd_work_mask: np.ndarray | None = None
     if valid_pairs >= 4:
         g_stack = np.stack(valid_grays, axis=0).astype(np.float32)
         m_stack = np.stack(valid_mags, axis=0)
@@ -347,6 +361,10 @@ def prepare_video_cpu_stage(
         else:
             bgr_sub = valid_bgrs
         bgr_med_strip = np.median(np.stack(bgr_sub, axis=0), axis=0).astype(np.uint8)
+        sam2_med_vy = med_vy
+        sam2_med_mag = med_mag
+        sam2_bgr_med_strip = bgr_med_strip
+        sam2_temporal_std = temporal_std
         lab_strip = cv2.cvtColor(bgr_med_strip, cv2.COLOR_BGR2Lab).astype(np.float32)
         L_s, a_s, b_s = lab_strip[:, :, 0], lab_strip[:, :, 1], lab_strip[:, :, 2]
 
@@ -402,6 +420,7 @@ def prepare_video_cpu_stage(
                     osd_col_end = max(osd_col_end, wx2)
             if osd_col_end > 0:
                 osd_col_end = max(osd_col_end, int(round(0.54 * work_w)))
+        sam2_osd_work_mask = osd_work_mask.copy()
 
         stat_edge_seed = stat_edge & (~osd_work_mask) & (~road_color_veto)
         raw_static[osd_work_mask] = False
@@ -660,13 +679,18 @@ def prepare_video_cpu_stage(
                 and float(np.mean(gray_mean[comp])) < 85.0
             ):
                 ego_work[comp] = 1
+                dark_pillars_work[comp] = 1
             elif touches_top and (y + h) <= max_top_y and w <= int(work_w * 0.35):
                 if float(np.mean(gray_mean[comp])) < 105.0:
                     ego_work[comp] = 1
+                    dark_pillars_work[comp] = 1
 
     ego_flow_full = (cv2.resize(ego_work, (meta.width, meta.height), interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8)
     hood_opaque_full = (
         cv2.resize(hood_opaque_work, (meta.width, meta.height), interpolation=cv2.INTER_NEAREST) > 0
+    ).astype(np.uint8)
+    dark_pillars_full = (
+        cv2.resize(dark_pillars_work, (meta.width, meta.height), interpolation=cv2.INTER_NEAREST) > 0
     ).astype(np.uint8)
 
     straight_only = [t for asym, t in straight_candidates if asym <= vc.straight_flow_asymmetry_max]
@@ -699,6 +723,13 @@ def prepare_video_cpu_stage(
             raise RuntimeError(f"Could not decode frames from {vpath}")
 
     rep_frame_bgr = straight_frames[len(straight_frames) // 2]
+    sam2_work_frames: list[np.ndarray] | None = None
+    if valid_pairs >= 4:
+        sel_idx = [0, len(straight_frames) // 2, len(straight_frames) - 1] if len(straight_frames) >= 3 else list(range(len(straight_frames)))
+        sam2_work_frames = [
+            cv2.resize(straight_frames[k], (work_w, work_h), interpolation=cv2.INTER_AREA)
+            for k in sel_idx
+        ]
     return PreparedVideoCPUStage(
         video_path=vpath,
         meta=meta,
@@ -712,6 +743,13 @@ def prepare_video_cpu_stage(
         rep_frame_bgr=rep_frame_bgr,
         cpu_time_s=round(time.perf_counter() - t0, 2),
         t_start=t0,
+        sam2_work_frames=sam2_work_frames,
+        sam2_med_vy=sam2_med_vy,
+        sam2_med_mag=sam2_med_mag,
+        sam2_bgr_med_strip=sam2_bgr_med_strip,
+        sam2_temporal_std=sam2_temporal_std,
+        sam2_osd_work_mask=sam2_osd_work_mask,
+        sam2_dark_pillars_full=dark_pillars_full,
     )
 
 
@@ -1649,26 +1687,64 @@ def finalize_video_gpu_stage(
     # with actual downward road motion (mean_vy > 0.85 * w_scale), reserving full-frame subtraction for
     # stationary clips (valid_flow_pairs < 6).
     seg_rep = run_mapillary_segmentation_single(rep_frame_bgr, cfg)
-    center_high_bleed = bool(
-        np.any(
-            ego_full[
-                int(0.55 * meta.height) : int(0.84 * meta.height),
-                int(0.25 * meta.width) : int(0.75 * meta.width),
-            ]
-            > 0
+    ego_sam2_method: str | None = None
+    ego_sam2_iou: float | None = None
+
+    # Default SAM 2.1 flow-shear ego-hood segmentation on moving clips (replaces heuristic hood contours)
+    used_sam2 = False
+    if (
+        prep.valid_flow_pairs >= 4
+        and prep.sam2_work_frames
+        and prep.sam2_med_vy is not None
+        and prep.sam2_med_mag is not None
+        and prep.sam2_bgr_med_strip is not None
+        and prep.sam2_osd_work_mask is not None
+    ):
+        try:
+            sam_out = segment_ego_hood_sam2(
+                frames_work_bgr=prep.sam2_work_frames,
+                med_vy=prep.sam2_med_vy,
+                med_mag=prep.sam2_med_mag,
+                bgr_med_strip=prep.sam2_bgr_med_strip,
+                osd_work_mask=prep.sam2_osd_work_mask,
+                orig_wh=(meta.width, meta.height),
+                temporal_std=prep.sam2_temporal_std,
+                max_bottom_fraction=cfg.video_calibrator.ego_max_bottom_fraction,
+                preferred_device=cfg.models.device,
+            )
+            ego_full = sam_out.hood_mask_full.copy()
+            if prep.sam2_dark_pillars_full is not None:
+                ego_full = ((ego_full > 0) | (prep.sam2_dark_pillars_full > 0)).astype(np.uint8)
+            ego_sam2_method = sam_out.method
+            ego_sam2_iou = sam_out.sam_iou
+            used_sam2 = True
+        except Exception as exc:
+            logger.warning("SAM 2.1 ego segmentation failed (%s); falling back to flow ego mask.", exc)
+
+    if not used_sam2:
+        center_high_bleed = bool(
+            np.any(
+                ego_full[
+                    int(0.55 * meta.height) : int(0.84 * meta.height),
+                    int(0.25 * meta.width) : int(0.75 * meta.width),
+                ]
+                > 0
+            )
         )
-    )
-    if prep.valid_flow_pairs < 6:
-        ego_full = ((ego_full > 0) & (seg_rep.road_surface_mask == 0)).astype(np.uint8)
-    elif float(np.mean(ego_full > 0)) > 0.08 or center_high_bleed:
-        # Subtract semantic road pixels (e.g. 0000025 semi-transparent windshield reflection over asphalt),
-        # while strictly protecting verified high-gradient opaque striped/painted hood pixels (hood_opaque_full)
-        # up to y >= 0.75*H and bottom-2.5% painted corner slivers!
-        protected_hood = (prep.hood_opaque_full > 0).copy()
-        protected_hood[int(0.975 * meta.height) :, :] = True
-        erase_bleed = (seg_rep.road_surface_mask > 0) & (~protected_hood)
-        ego_full = ((ego_full > 0) & (~erase_bleed)).astype(np.uint8)
-    ego_full = ((ego_full > 0) | (seg_rep.ego_vehicle_mask > 0)).astype(np.uint8)
+        if prep.valid_flow_pairs < 6:
+            ego_full = ((ego_full > 0) & (seg_rep.road_surface_mask == 0)).astype(np.uint8)
+        elif float(np.mean(ego_full > 0)) > 0.08 or center_high_bleed:
+            protected_hood = (prep.hood_opaque_full > 0).copy()
+            protected_hood[int(0.975 * meta.height) :, :] = True
+            erase_bleed = (seg_rep.road_surface_mask > 0) & (~protected_hood)
+            ego_full = ((ego_full > 0) & (~erase_bleed)).astype(np.uint8)
+        ego_full = ((ego_full > 0) | (seg_rep.ego_vehicle_mask > 0)).astype(np.uint8)
+    elif ego_sam2_method == "sam2_hoodless" and np.any(seg_rep.ego_vehicle_mask > 0):
+        # On hoodless clips where SAM found no bottom corner, only union small bottom-border Mask2Former ego slivers
+        bot_m2f = seg_rep.ego_vehicle_mask.copy()
+        bot_m2f[: int(0.92 * meta.height), :] = 0
+        if float(np.mean(bot_m2f > 0)) <= 0.015:
+            ego_full = ((ego_full > 0) | (bot_m2f > 0)).astype(np.uint8)
 
     # Contiguous bottom-anchored v_bonnet BEFORE adding bottom-left OSD strip
     v_bonnet = _compute_contiguous_v_bonnet(ego_full, osd_boxes_xyxy=telemetry.osd_boxes_xyxy)
@@ -1962,12 +2038,100 @@ def finalize_video_gpu_stage(
             "pitch_std_deg": round(float(pitch_std_deg), 3),
             "vp_v_std_norm": round(float(vp_v_std_norm), 5),
             "unidepth_scale_factor": round(float(unidepth_scale), 4) if unidepth_scale is not None else None,
+            "ego_sam2_method": ego_sam2_method,
+            "ego_sam2_iou": ego_sam2_iou,
             "cpu_stage_time_s": prep.cpu_time_s,
             "gpu_stage_time_s": gpu_time_s,
             "processing_time_s": round(float(elapsed_s), 2),
         },
     }
     return roi_dict, rep_frame_bgr
+
+
+def refit_hilly_roi_polylines(
+    roi: dict[str, Any],
+    ego_full: np.ndarray,
+    cfg: PipelineConfig,
+    rep_frame_bgr: np.ndarray | None = None,
+) -> tuple[dict[str, list[list[float]]], list[list[float]], float | None]:
+    """Recompute iso-distance polylines after session `h_cam_m`/`roll_deg` regularization.
+
+    Refits the Stage-5 `UniDepthV2` horizon-anchored non-planar road spline whenever
+    `non_planar_hilly` is present in `roi['flags']`; otherwise projects analytically via `PlanarRoadGeometry`.
+    """
+    W, H = int(roi["width"]), int(roi["height"])
+    intr = roi["intrinsics"]
+    K = CameraIntrinsics(
+        width=W,
+        height=H,
+        fx=float(intr["fx"]),
+        fy=float(intr["fy"]),
+        cx=float(intr["cx"]),
+        cy=float(intr["cy"]),
+        k1=float(roi.get("k1", intr.get("k1", 0.0))),
+    )
+    u_vp = float(roi["vanishing_point"]["u"])
+    v_vp = float(roi["vanishing_point"]["v"])
+    roll_deg = float(roi["roll_deg"])
+    h_cam_m = float(roi["h_cam_m"])
+    geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_deg, h_cam_m=h_cam_m)
+    hor_poly = geom.horizon_polyline(num_points=cfg.geometry.polyline_num_points)
+
+    if "non_planar_hilly" in roi.get("flags", []):
+        if rep_frame_bgr is None:
+            from .video_io import read_frame_burst
+
+            dur = float(roi.get("duration_s", 0.0))
+            t_rep = min(max(0.0, dur * 0.5), max(0.0, dur - 0.2)) if dur >= 1.0 else 0.0
+            fb = read_frame_burst(roi["source_path"], t_rep, num_frames=1)
+            rep_frame_bgr = fb[0] if fb else None
+
+        if rep_frame_bgr is not None:
+            seg_rep = run_mapillary_segmentation_single(rep_frame_bgr, cfg)
+            er_r = max(4, int(round(8.0 * W / 2560.0)))
+            er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * er_r + 1, 2 * er_r + 1))
+            road_clean = (
+                (cv2.erode((seg_rep.road_surface_mask > 0).astype(np.uint8), er_k) > 0) & (ego_full == 0)
+            ).astype(np.uint8)
+            ud = run_unidepth_batch([rep_frame_bgr], cfg, intrinsics_list=[K], batch_size=1)[0]
+            road_for_ud = undistort_mask(road_clean, K)
+            geom_ud = PlanarRoadGeometry(
+                intrinsics=ud.intrinsics, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_deg, h_cam_m=1.0
+            )
+            h_ud_rep, dv_s, zg_s, zpu_s = extract_gravity_aligned_road_stats_gpu(
+                ud.points_3d, road_for_ud, geom_ud, near_z_range=(10.0, 18.0), fallback_z_range=(5.0, 18.0)
+            )
+            ud.release_gpu()
+            if h_ud_rep is not None and dv_s.size >= 150 and zpu_s.size == zg_s.size:
+                z_planar = h_cam_m * zpu_s
+                align_zone = (z_planar >= 9.0) & (z_planar <= 18.0) & (zg_s > 1.0)
+                align_fb = (z_planar >= 6.0) & (z_planar <= 18.0) & (zg_s > 1.0)
+                if np.count_nonzero(align_zone) >= 60:
+                    ud_scale = float(np.clip(np.median(z_planar[align_zone] / zg_s[align_zone]), 0.25, 4.0))
+                elif np.count_nonzero(align_fb) >= 60:
+                    ud_scale = float(np.clip(np.median(z_planar[align_fb] / zg_s[align_fb]), 0.25, 4.0))
+                else:
+                    ud_scale = 1.0
+                z_aligned = ud_scale * zg_s
+                w_blend = np.clip((z_planar - 8.0) / 6.0, 0.0, 1.0)
+                z_target = (1.0 - w_blend) * z_planar + w_blend * z_aligned
+                iso_poly, _ = fit_horizon_anchored_iso_polylines(
+                    dv_s,
+                    z_target,
+                    geom,
+                    cfg.geometry.distance_cutoffs_m,
+                    n_bins=cfg.image_calibrator.ground_spline_bins,
+                    num_points=cfg.geometry.polyline_num_points,
+                    scale_factor=1.0,
+                )
+                assert_strict_iso_monotonicity(iso_poly, hor_poly, W, H)
+                return iso_poly, hor_poly, ud_scale
+
+    iso_poly = geom.all_iso_distance_polylines(
+        cfg.geometry.distance_cutoffs_m, num_points=cfg.geometry.polyline_num_points
+    )
+    assert_strict_iso_monotonicity(iso_poly, hor_poly, W, H)
+    return iso_poly, hor_poly, None
 
 
 def calibrate_video(
