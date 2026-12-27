@@ -71,3 +71,7 @@ Default to working exclusively within the folder belonging to the person current
 Respect folder ownership, maintain separation of work, and avoid unintended cross-folder dependencies.
 
 When ownership or the scope of a requested change is unclear, ask the user before proceeding.
+
+7. Python Package Management
+
+Use uv as the exclusive Python package and project manager across this repository. For python project initialization, creating virtual environments, installing dependencies, managing Python versions, and running Python scripts.

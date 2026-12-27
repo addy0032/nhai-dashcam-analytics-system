@@ -1,0 +1,123 @@
+# NHAI Dual-Mode Metric Distance ROI & Self-Calibration Configuration
+# All spatial margins are expressed in normalized coordinates [0.0, 1.0]
+# so the pipeline is strictly resolution-independent (720p, 1080p, 2K, 4K, arbitrary).
+
+camera_profiles:
+  cp_f86c:
+    description: "CP PLUS CP-F86C 1/2.8-inch Sony Starvis, 3.0mm lens"
+    hfov_deg: 106.0
+    vfov_deg: 77.0
+    dfov_deg: 139.0
+    aspect_ratio: 1.7777778 # 16:9
+    aspect_ratio_tol: 0.08
+    osd_signature_regex: "(?i)CP\\s*PLUS"
+  unknown:
+    description: "Unconstrained external/online/synthetic camera"
+    default_hfov_deg: 90.0 # Fallback prior only if visual estimation fails
+    hfov_min_deg: 45.0
+    hfov_max_deg: 145.0
+
+osd:
+  # Fast lower-left strip for CP-F86C videos/frames (verified on 2K/1080p/720p/1366x768)
+  cp_f86c_roi_norm: [0.00, 0.90, 0.62, 1.00] # [x1, y1, x2, y2]
+  # Full top and bottom vertical scan margins for auto OSD localization
+  top_margin_norm: 0.15
+  bottom_margin_norm: 0.15
+  mask_pad_x_norm: 0.008
+  mask_pad_y_norm: 0.012
+  sample_hz: 1.0
+  min_moving_speed_kmh: 20.0
+  max_valid_speed_kmh: 160.0
+  max_accel_kmh_per_s: 15.0
+  median_filter_window: 5
+  steady_window_duration_s: 1.0
+  steady_speed_std_max_kmh: 3.5
+  steady_min_speed_kmh: 22.0
+  # Multi-frame static-bonnet subtraction toggle in video mode for bright-bonnet OCR
+  enable_bonnet_bg_suppression: true
+
+geometry:
+  # Valid vanishing point normalized vertical range (extended to 0.88 for steep mountain stretches like Ramban-Banihal)
+  v_vp_norm_min: 0.25
+  v_vp_norm_max: 0.88
+  u_vp_norm_min: 0.20
+  u_vp_norm_max: 0.80
+  # Physical camera mounting height bounds for NHAI patrol vehicles (metres)
+  h_cam_min_m: 1.15
+  h_cam_max_m: 2.30
+  h_cam_nominal_m: 1.55
+  # IRC highway geometry priors
+  irc_lane_width_m: 3.50
+  irc_kerb_block_m: 0.50
+  # Ignore mask margin above horizon (fraction of frame height)
+  ignore_horizon_margin_norm: 0.015
+  # Distance cutoffs required by NHAI RFP (metres)
+  distance_cutoffs_m: [4, 5, 6, 8, 9, 10, 14, 15, 16, 18, 20, 22, 25, 28, 30, 35, 40, 45]
+  # Highlighted distance contours for visual QA overlays and CVAT guides
+  qa_highlight_cutoffs_m: [9, 10, 15, 20, 25, 35, 45]
+  polyline_num_points: 48
+
+video_calibrator:
+  # Working resolution for optical flow & ego mask computation (upsampled back to native W x H)
+  flow_work_width: 960
+  ego_mask_num_pairs: 80
+  ego_static_flow_max_px: 0.90 # At flow_work_width scale
+  ego_persistence_thresh: 0.72
+  # Border-anchor enforcement so semi-transparent mid-frame windshield reflections are NEVER masked
+  ego_border_band_norm: 0.03
+  ego_max_bottom_fraction: 0.30
+  ego_max_side_fraction: 0.14
+  ego_max_top_fraction: 0.12
+  # Straight-road selection for GeoCalib + VP RANSAC
+  geocalib_num_frames: 30
+  straight_flow_asymmetry_max: 0.32
+  # Lucas-Kanade physics height solver
+  lk_num_windows: 5
+  lk_dt_target_s: 0.40
+  lk_num_points: 40
+  lk_fb_error_max_px: 1.0
+  # Proportional vertical margins inside available road band (v_bonnet - v_vp)
+  lk_road_top_frac: 0.22
+  lk_road_bottom_frac: 0.88
+  lk_road_half_width_norm: 0.18
+  # Non-planar / hilly stretch trigger (horizon vertical std across clip frames)
+  non_planar_vp_std_norm: 0.025
+  non_planar_pitch_std_deg: 2.0
+
+image_calibrator:
+  # Pretrained Mapillary Vistas semantic segmentation model
+  seg_model_id: "facebook/mask2former-swin-large-mapillary-vistas-semantic"
+  # Heavy occlusion fallback threshold: minimum fraction of lower-half frame that must be unobstructed road
+  heavy_occlusion_min_road_ratio: 0.08
+  # Minimum unobstructed road pixels for ground spline/surface fit
+  min_road_pixels_for_fit: 2500
+  # Longitudinal spline / piecewise-planar bins over normalized v
+  ground_spline_bins: 16
+  # Whether to apply soft 3.50m IRC lane-width refinement when crisp multi-lane markings exist
+  use_lane_width_prior: true
+
+models:
+  # Cap internal inference long side so 4K (3840x2160) images stay well below 6 GB VRAM on RTX 4060 8 GB
+  max_inference_long_side: 1536
+  use_fp16: true
+  device: "cuda"
+  geocalib_weights: "distorted" # GeoCalib 'simple_radial' model uses 'distorted' weights
+  geocalib_camera_model: "simple_radial"
+  unidepth_repo: "lpiccinelli-eth/UniDepth"
+  unidepth_version: "v2"
+  unidepth_backbone: "vitl14" # vitl14 (~3 GB FP16) with automatic fallback to vitb14/vits14 if OOM
+
+export:
+  overlay_alpha: 0.38
+  ego_mask_color_bgr: [40, 40, 235]
+  horizon_color_bgr: [0, 255, 255]
+  vp_color_bgr: [255, 0, 255]
+  # Distinct BGR colors for highlighted QA distance lines
+  cutoff_colors_bgr:
+    9: [0, 255, 128]
+    10: [0, 230, 255]
+    15: [0, 180, 255]
+    20: [0, 120, 255]
+    25: [80, 80, 255]
+    35: [220, 80, 255]
+    45: [255, 140, 60]
