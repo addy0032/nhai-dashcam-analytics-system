@@ -55,10 +55,15 @@ class GeoCalibOutput:
 
 @dataclass
 class UniDepthOutput:
-    depth_m: np.ndarray  # (H, W) float32 metric Z depth
-    points_3d: np.ndarray  # (3, H, W) float32 (X, Y, Z) in UniDepth camera coords
-    intrinsics: CameraIntrinsics  # Exact intrinsics matching points_3d ray geometry
+    depth_m: np.ndarray | None  # (H, W) float32 metric Z depth (None when keep_on_gpu=True)
+    points_3d: np.ndarray | torch.Tensor  # (3, H_pts, W_pts) float32/float16 (CUDA tensor when keep_on_gpu=True)
+    intrinsics: CameraIntrinsics  # Exact full-resolution (ow, oh) intrinsics matching ray geometry
     backbone_used: str
+
+    def release_gpu(self) -> None:
+        """Explicitly release retained CUDA point-cloud tensor after road-frame stats extraction."""
+        if isinstance(self.points_3d, torch.Tensor):
+            self.points_3d = np.empty((3, 0, 0), dtype=np.float32)
 
 
 @dataclass
@@ -66,7 +71,8 @@ class MapillarySegOutput:
     ego_vehicle_mask: np.ndarray  # (H, W) uint8 binary
     road_surface_mask: np.ndarray  # (H, W) uint8 binary (unobstructed asphalt + lane markings)
     lane_marking_mask: np.ndarray  # (H, W) uint8 binary (painted lane markings + crosswalks)
-    obstacle_mask: np.ndarray  # (H, W) uint8 binary (vehicles, persons, barriers, etc.)
+    obstacle_mask: np.ndarray  # (H, W) uint8 binary (vehicles, persons, barriers, curbs, sky, etc.)
+    dynamic_traffic_mask: np.ndarray  # (H, W) uint8 binary (ONLY moving-capable vehicles/persons/riders)
     unobstructed_road_ratio: float
 
 
@@ -83,7 +89,7 @@ class ModelPool:
 
     _m2f_processor: Any = None
     _m2f_model: Any = None
-    _m2f_class_sets: tuple[set[int], set[int], set[int], set[int]] | None = None
+    _m2f_class_sets: tuple[set[int], set[int], set[int], set[int], set[int], set[int]] | None = None
 
     _unidepth: Any = None
     _unidepth_backbone: str = "vitl14"
@@ -112,7 +118,9 @@ class ModelPool:
         return model, cam_model
 
     @classmethod
-    def get_mask2former(cls, cfg: PipelineConfig) -> tuple[Any, Any, tuple[set[int], set[int], set[int], set[int]]]:
+    def get_mask2former(
+        cls, cfg: PipelineConfig
+    ) -> tuple[Any, Any, tuple[set[int], set[int], set[int], set[int], set[int], set[int]]]:
         if cls._m2f_model is not None and cls._m2f_processor is not None and cls._m2f_class_sets is not None:
             return cls._m2f_processor, cls._m2f_model, cls._m2f_class_sets
 
@@ -125,7 +133,12 @@ class ModelPool:
 
         logger.info("Loading Mapillary Vistas Mask2Former into GPU ModelPool: %s", model_id)
         processor = AutoImageProcessor.from_pretrained(model_id)
-        model = Mask2FormerForUniversalSegmentation.from_pretrained(model_id, torch_dtype=dtype).to(device).eval()
+        fork_devs = [device] if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=fork_devs):
+            torch.manual_seed(42)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(42)
+            model = Mask2FormerForUniversalSegmentation.from_pretrained(model_id, torch_dtype=dtype).to(device).eval()
 
         id2label: dict[int, str] = {int(k): str(v).lower() for k, v in model.config.id2label.items()}
         ego_ids = {
@@ -151,7 +164,7 @@ class ModelPool:
             and "sidewalk" not in name
             and "curb" not in name
         }
-        obstacle_ids = {
+        dynamic_traffic_ids = {
             cid
             for cid, name in id2label.items()
             if cid not in ego_ids
@@ -168,25 +181,73 @@ class ModelPool:
                     "caravan",
                     "trailer",
                     "person",
+                    "rider",
                     "bicyclist",
                     "motorcyclist",
-                    "rider",
-                    "barrier",
-                    "guard rail",
+                )
+            )
+        }
+
+        obstacle_ids = {
+            cid
+            for cid, name in id2label.items()
+            if cid not in ego_ids
+            and cid not in road_ids
+            and (
+                cid in dynamic_traffic_ids
+                or any(
+                    tok in name
+                    for tok in (
+                        "barrier",
+                        "guard rail",
+                        "curb",
+                        "wall",
+                        "fence",
+                        "pole",
+                        "sign",
+                        "sky",
+                        "vegetation",
+                    )
+                )
+            )
+        }
+
+        preserve_ground_ids = {
+            cid
+            for cid, name in id2label.items()
+            if cid in road_ids
+            or cid in lane_ids
+            or any(
+                tok in name
+                for tok in (
                     "curb",
-                    "wall",
-                    "fence",
-                    "pole",
-                    "sign",
-                    "sky",
+                    "sidewalk",
+                    "terrain",
                     "vegetation",
+                    "sand",
+                    "snow",
+                    "water",
+                    "ground",
+                    "pothole",
+                    "manhole",
+                    "catch basin",
+                    "pedestrian area",
+                    "bike lane",
+                    "parking",
                 )
             )
         }
 
         cls._m2f_processor = processor
         cls._m2f_model = model
-        cls._m2f_class_sets = (ego_ids, road_ids, lane_ids, obstacle_ids)
+        cls._m2f_class_sets = (
+            ego_ids,
+            road_ids,
+            lane_ids,
+            obstacle_ids,
+            dynamic_traffic_ids,
+            preserve_ground_ids,
+        )
         log_vram("pool_mask2former_ready")
         return processor, model, cls._m2f_class_sets
 
@@ -334,7 +395,12 @@ def run_geocalib_batch(
 
                 try:
                     batch_t = cpu_t.to(device, non_blocking=True)
-                    res = model.calibrate(batch_t, camera_model=cam_model)
+                    fork_devs = [device] if device.type == "cuda" else []
+                    with torch.random.fork_rng(devices=fork_devs):
+                        torch.manual_seed(42)
+                        if device.type == "cuda":
+                            torch.cuda.manual_seed_all(42)
+                        res = model.calibrate(batch_t, camera_model=cam_model)
                 except torch.cuda.OutOfMemoryError:
                     trim_cuda_cache_if_high(0.0)
                     if cur_bs == 1:
@@ -411,24 +477,31 @@ def run_unidepth_batch(
     cfg: PipelineConfig,
     intrinsics_list: list[CameraIntrinsics | None] | None = None,
     batch_size: int = 2,
+    keep_on_gpu: bool = True,
 ) -> list[UniDepthOutput]:
-    """Run true batched UniDepthV2-vitl14 (FP16, resolution_level=9) with auto-OOM backoff.
+    """Run true batched UniDepthV2-vitl14 (FP16, resolution_level=9) conditioned on Pinhole K_inf.
 
-    Undistorts radial barrel distortion k1 before inference when |k1| > 0.015 so UniDepthV2's
-    rectilinear rays align accurately with wide-angle dashcam pixels, and returns the exact
-    matching `ud.intrinsics` alongside `(depth_m, points_3d)` rescaled to native (W, H).
+    When `K_in` is provided:
+    1. Undistorts radial barrel distortion k1 when |K_in.k1| > 0.015.
+    2. Scales `K_in` to inference resolution (iw, ih) and passes a batched `BatchCamera` of
+       `Pinhole(K=K_inf)` directly into `model.infer(batch_t, camera=bcam)` so `pred["points"]`
+       lives in the exact calibrated focal-length ray frame (e.g., 106 deg CP-F86C HFoV).
+    3. Returns `UniDepthOutput.intrinsics` matching `K_in` (with k1=0.0) when conditioned,
+       or `pred["intrinsics"]` when unconditioned.
     """
     if not frames_bgr:
         return []
+
+    from unidepth.utils.camera import BatchCamera, Pinhole
 
     device = get_device(cfg.models.device)
     model, backbone_used = ModelPool.get_unidepth(cfg)
     use_amp = cfg.models.use_fp16 and device.type == "cuda"
     max_side = min(1024, cfg.models.max_inference_long_side)
 
-    # Pre-undistort (when |k1| > 0.015) and group by exact (inf_h, inf_w)
+    # Pre-undistort (when |k1| > 0.015) and group by exact (inf_h, inf_w, has_K)
     prepared: list[tuple[int, np.ndarray, int, int, int, int, CameraIntrinsics | None]] = []
-    groups: dict[tuple[int, int], list[int]] = defaultdict(list)
+    groups: dict[tuple[int, int, bool], list[int]] = defaultdict(list)
 
     for idx, frame_bgr in enumerate(frames_bgr):
         oh, ow = frame_bgr.shape[:2]
@@ -436,20 +509,18 @@ def run_unidepth_batch(
 
         work_bgr = frame_bgr
         if K_in is not None and abs(K_in.k1) > 0.015:
-            # Undistort wide-angle barrel distortion so UniDepthV2 rectilinear ray geometry is unbiased
             dist = np.array([K_in.k1, 0.0, 0.0, 0.0], dtype=np.float64)
             work_bgr = cv2.undistort(frame_bgr, K_in.as_matrix(), dist)
 
         inf_bgr, _ = cap_image_long_side(work_bgr, max_long_side=max_side, divisible_by=14)
         ih, iw = inf_bgr.shape[:2]
         prepared.append((idx, inf_bgr, iw, ih, ow, oh, K_in))
-        groups[(ih, iw)].append(idx)
+        groups[(ih, iw, K_in is not None)].append(idx)
 
     outputs: list[UniDepthOutput | None] = [None] * len(frames_bgr)
 
     with torch.inference_mode():
-        for (ih, iw), group_indices in groups.items():
-            # B=2 keeps UniDepthV2-vitl14 + resident ModelPool strictly under ~6.6 GB (zero WDDM spill!)
+        for (ih, iw, has_k), group_indices in groups.items():
             cur_bs = max(1, min(batch_size, len(group_indices)))
             pos = 0
             while pos < len(group_indices):
@@ -458,15 +529,38 @@ def run_unidepth_batch(
                     cv2.cvtColor(prepared[i][1], cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
                     for i in chunk_ids
                 ]
-                # UniDepthV2 expects float32 in [0.0, 1.0]
                 cpu_t = torch.from_numpy(np.stack(arrs, axis=0)).float().div_(255.0)
                 if device.type == "cuda":
                     cpu_t = cpu_t.pin_memory()
 
+                cam_arg = None
+                if has_k:
+                    pinholes = []
+                    k_mats = []
+                    for i in chunk_ids:
+                        K_in = prepared[i][6]
+                        assert K_in is not None
+                        K_inf = K_in.scaled_to(iw, ih)
+                        k_t = torch.from_numpy(K_inf.as_matrix()).to(device=device, dtype=torch.float32).unsqueeze(0)
+                        k_mats.append(k_t)
+                        pinholes.append(Pinhole(K=k_t))
+                    if len(pinholes) == 1:
+                        cam_arg = pinholes[0]
+                    else:
+                        cam_arg = BatchCamera(
+                            torch.cat([p.params for p in pinholes], dim=0),
+                            torch.cat(k_mats, dim=0),
+                            ["Pinhole"] * len(pinholes),
+                            pinholes,
+                        )
+
                 try:
                     batch_t = cpu_t.to(device, non_blocking=True)
                     with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
-                        pred = model.infer(batch_t)
+                        if cam_arg is not None:
+                            pred = model.infer(batch_t, camera=cam_arg)
+                        else:
+                            pred = model.infer(batch_t)
                 except torch.cuda.OutOfMemoryError:
                     trim_cuda_cache_if_high(0.0)
                     if cur_bs == 1:
@@ -475,17 +569,33 @@ def run_unidepth_batch(
                     logger.warning("UniDepthV2 OOM -> backing off batch_size to %d", cur_bs)
                     continue
 
-                depths = pred["depth"].detach().float().cpu().numpy()  # (B, 1, ih, iw)
-                points = pred["points"].detach().float().cpu().numpy()  # (B, 3, ih, iw)
+                pts_batch = pred["points"].detach()  # (B, 3, ih, iw) on CUDA
                 K_preds = pred.get("intrinsics")
                 K_preds_np = K_preds.detach().float().cpu().numpy() if K_preds is not None else None
+                depths_np = (
+                    pred["depth"].detach().float().cpu().numpy() if not keep_on_gpu else None
+                )
+                points_np = (
+                    pts_batch.float().cpu().numpy() if not keep_on_gpu else None
+                )
 
                 for j, orig_idx in enumerate(chunk_ids):
                     _, _, _, _, ow, oh, K_in = prepared[orig_idx]
-                    d_inf = depths[j, 0]
-                    pts_inf = points[j]
 
-                    if K_preds_np is not None:
+                    # Verified live: when conditioned on `camera=Pinhole/BatchCamera`, `pred["points"]`
+                    # is unprojected strictly under `K_inf` (even though `pred["intrinsics"]` reports the
+                    # unconditioned head's estimate). Therefore `K_out` MUST match `K_in` (k1=0.0)!
+                    if has_k and K_in is not None:
+                        K_out = CameraIntrinsics(
+                            width=ow,
+                            height=oh,
+                            fx=K_in.fx,
+                            fy=K_in.fy,
+                            cx=K_in.cx,
+                            cy=K_in.cy,
+                            k1=0.0,
+                        )
+                    elif K_preds_np is not None:
                         Kp = K_preds_np[j]
                         K_out = CameraIntrinsics(
                             width=iw,
@@ -496,30 +606,41 @@ def run_unidepth_batch(
                             cy=float(Kp[1, 2]),
                             k1=0.0,
                         ).scaled_to(ow, oh)
-                    elif K_in is not None:
-                        K_out = K_in
                     else:
                         K_out = intrinsics_from_hfov(ow, oh, hfov_deg=90.0)
 
-                    if (ih, iw) != (oh, ow):
-                        d_full = cv2.resize(d_inf, (ow, oh), interpolation=cv2.INTER_LINEAR)
-                        pts_hwc = np.transpose(pts_inf, (1, 2, 0))
-                        pts_full = np.transpose(
-                            cv2.resize(pts_hwc, (ow, oh), interpolation=cv2.INTER_LINEAR),
-                            (2, 0, 1),
+                    if keep_on_gpu:
+                        # Zero-copy GPU residency at UniDepthV2's exact (3, ih, iw) ViT grid!
+                        # Eliminates 44-100 MB/img GPU -> CPU -> 3-ch cv2.resize -> GPU roundtrip.
+                        outputs[orig_idx] = UniDepthOutput(
+                            depth_m=None,
+                            points_3d=pts_batch[j].clone(),
+                            intrinsics=K_out,
+                            backbone_used=backbone_used,
                         )
                     else:
-                        d_full = d_inf
-                        pts_full = pts_inf
+                        assert depths_np is not None and points_np is not None
+                        d_inf = depths_np[j, 0]
+                        pts_inf = points_np[j]
+                        if (ih, iw) != (oh, ow):
+                            d_full = cv2.resize(d_inf, (ow, oh), interpolation=cv2.INTER_LINEAR)
+                            pts_hwc = np.transpose(pts_inf, (1, 2, 0))
+                            pts_full = np.transpose(
+                                cv2.resize(pts_hwc, (ow, oh), interpolation=cv2.INTER_LINEAR),
+                                (2, 0, 1),
+                            )
+                        else:
+                            d_full = d_inf
+                            pts_full = pts_inf
 
-                    outputs[orig_idx] = UniDepthOutput(
-                        depth_m=d_full.astype(np.float32),
-                        points_3d=pts_full.astype(np.float32),
-                        intrinsics=K_out,
-                        backbone_used=backbone_used,
-                    )
+                        outputs[orig_idx] = UniDepthOutput(
+                            depth_m=d_full.astype(np.float32),
+                            points_3d=pts_full.astype(np.float32),
+                            intrinsics=K_out,
+                            backbone_used=backbone_used,
+                        )
 
-                del batch_t, pred
+                del batch_t, pred, pts_batch
                 pos += len(chunk_ids)
                 trim_cuda_cache_if_high()
 
@@ -530,8 +651,11 @@ def run_unidepth_single(
     frame_bgr: np.ndarray,
     cfg: PipelineConfig,
     intrinsics: CameraIntrinsics | None = None,
+    keep_on_gpu: bool = False,
 ) -> UniDepthOutput:
-    return run_unidepth_batch([frame_bgr], cfg, intrinsics_list=[intrinsics], batch_size=1)[0]
+    return run_unidepth_batch(
+        [frame_bgr], cfg, intrinsics_list=[intrinsics], batch_size=1, keep_on_gpu=keep_on_gpu
+    )[0]
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +717,9 @@ def run_mapillary_segmentation_batch(
         return []
 
     device = get_device(cfg.models.device)
-    processor, model, (ego_ids, road_ids, lane_ids, obstacle_ids) = ModelPool.get_mask2former(cfg)
+    processor, model, (ego_ids, road_ids, lane_ids, obstacle_ids, dynamic_traffic_ids, preserve_ground_ids) = (
+        ModelPool.get_mask2former(cfg)
+    )
     dtype = torch.float16 if (cfg.models.use_fp16 and device.type == "cuda") else torch.float32
 
     prepared: list[tuple[int, Image.Image, int, int, int, int]] = []
@@ -612,6 +738,8 @@ def run_mapillary_segmentation_batch(
     road_ids_list = list(road_ids)
     lane_ids_list = list(lane_ids)
     obstacle_ids_list = list(obstacle_ids)
+    dynamic_ids_list = list(dynamic_traffic_ids)
+    preserve_ground_list = list(preserve_ground_ids)
 
     with torch.inference_mode():
         for (ih, iw), group_indices in groups.items():
@@ -656,6 +784,27 @@ def run_mapillary_segmentation_batch(
                         max_side_frac=cfg.video_calibrator.ego_max_side_fraction,
                     )
                     obstacle_mask = np.isin(seg_full, obstacle_ids_list).astype(np.uint8)
+                    dynamic_traffic_mask = np.isin(seg_full, dynamic_ids_list).astype(np.uint8)
+
+                    # Promote bottom-12% border-anchored non-ground slivers (e.g., g0010 bottom-right
+                    # pickup bonnet corner) out of obstacle_mask/dynamic_traffic_mask and into ego_mask.
+                    # Large adjacent vehicles (like the bus in g0100) extend well above 0.88*oh and remain untouched!
+                    non_ground = (~np.isin(seg_full, preserve_ground_list)).astype(np.uint8)
+                    num_ng, lbl_ng, stats_ng, _ = cv2.connectedComponentsWithStats(non_ground, connectivity=8)
+                    sliver_top_min = int(0.88 * oh)
+                    min_sliver_area = max(32, int(round(0.00015 * oh * ow)))
+                    for cid in range(1, num_ng):
+                        area_c = int(stats_ng[cid, cv2.CC_STAT_AREA])
+                        if area_c < min_sliver_area:
+                            continue
+                        cy = int(stats_ng[cid, cv2.CC_STAT_TOP])
+                        ch_c = int(stats_ng[cid, cv2.CC_STAT_HEIGHT])
+                        if (cy + ch_c) >= (oh - 2) and cy >= sliver_top_min:
+                            comp_sliver = lbl_ng == cid
+                            ego_mask[comp_sliver] = 1
+                            obstacle_mask[comp_sliver] = 0
+                            dynamic_traffic_mask[comp_sliver] = 0
+
                     road_mask = (np.isin(seg_full, road_ids_list) & (ego_mask == 0) & (obstacle_mask == 0)).astype(np.uint8)
                     lane_mask = (np.isin(seg_full, lane_ids_list) & (ego_mask == 0) & (obstacle_mask == 0)).astype(np.uint8)
 
@@ -669,6 +818,7 @@ def run_mapillary_segmentation_batch(
                         road_surface_mask=road_mask,
                         lane_marking_mask=lane_mask,
                         obstacle_mask=obstacle_mask,
+                        dynamic_traffic_mask=dynamic_traffic_mask,
                         unobstructed_road_ratio=road_ratio,
                     )
 

@@ -373,53 +373,153 @@ def _huber_location(values: np.ndarray, delta: float = 0.20, iters: int = 12) ->
     return mu
 
 
+def undistort_mask(mask: np.ndarray, K: CameraIntrinsics) -> np.ndarray:
+    """Undistort a binary mask with (K, k1) using INTER_NEAREST to align with undistorted UniDepthV2 points."""
+    if abs(K.k1) <= 0.015:
+        return mask
+    dist = np.array([K.k1, 0.0, 0.0, 0.0], dtype=np.float64)
+    return cv2.undistort(mask, K.as_matrix(), dist)
+
+
+def compute_road_apex_v(road_mask: np.ndarray) -> float | None:
+    """Compute robust far-road apex v_road_apex (p0.1 of morphologically opened main bottom-connected road component)."""
+    H, W = road_mask.shape[:2]
+    mask_u8 = (road_mask > 0).astype(np.uint8)
+    if np.count_nonzero(mask_u8) < 100:
+        return None
+    k = max(3, int(round(5.0 * (W / 2560.0))) | 1)
+    opened = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    num_l, labels, stats, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    if num_l <= 1:
+        ys, _ = np.nonzero(mask_u8 > 0)
+        return float(np.percentile(ys, 0.1)) if ys.size else None
+
+    bottom_reach_y = int(round(0.65 * H))
+    best_cid = -1
+    best_area = 0
+    for cid in range(1, num_l):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        y = int(stats[cid, cv2.CC_STAT_TOP])
+        h = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        if (y + h) >= bottom_reach_y and area > best_area:
+            best_area = area
+            best_cid = cid
+
+    if best_cid < 0:
+        # Fallback to largest component overall
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        best_cid = int(np.argmax(areas)) + 1
+
+    ys, _ = np.nonzero(labels == best_cid)
+    if ys.size < 20:
+        return None
+    return float(np.percentile(ys, 0.1))
+
+
+def build_road_corridor_mask(road_mask: np.ndarray, ego_mask: np.ndarray) -> np.ndarray:
+    """Build generously dilated road-corridor mask (ellipse 0.05*W x 0.03*H) excluding ego_mask.
+
+    Keeps lane markings, road edges, curbs, and low highway barriers inside the VP line-detection ROI
+    while semantically excluding overhead viaducts, toll canopies, buildings, and mountain cliffs.
+    """
+    H, W = road_mask.shape[:2]
+    mask_u8 = (road_mask > 0).astype(np.uint8)
+    if not np.any(mask_u8):
+        return (ego_mask == 0).astype(np.uint8)
+    kw = max(9, int(round(0.05 * W)) | 1)
+    kh = max(9, int(round(0.03 * H)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, kh))
+    dilated = cv2.dilate(mask_u8, kernel)
+    return ((dilated > 0) & (ego_mask == 0)).astype(np.uint8)
+
+
 def extract_gravity_aligned_road_stats_gpu(
     points_3d: np.ndarray | torch.Tensor,
     road_mask: np.ndarray | torch.Tensor,
     geom: PlanarRoadGeometry,
-    near_z_range: tuple[float, float] = (5.0, 18.0),
-) -> tuple[float | None, np.ndarray, np.ndarray]:
+    near_z_range: tuple[float, float] = (10.0, 18.0),
+    fallback_z_range: tuple[float, float] = (5.0, 18.0),
+) -> tuple[float | None, np.ndarray, np.ndarray, np.ndarray]:
     """Transform UniDepthV2 camera-frame 3D points into gravity-aligned road frame on GPU.
 
-    Computes:
-        h_i        = P_cam_i . n_road_down      (true camera height above road surface)
-        Z_ground_i = P_cam_i . z_road_forward   (true horizontal forward ground distance)
+    Supports `points_3d` at either full frame `(3, oh, ow)` or UniDepthV2's native ViT inference
+    grid `(3, ih, iw)` directly on CUDA (resizing binary `road_mask` to `(ih, iw)` via nearest-neighbor
+    and mapping ViT pixel centers back to `geom.intrinsics` `(ow, oh)` coordinates with zero
+    `GPU -> CPU -> 3ch resize -> GPU` roundtrip!).
 
     Returns:
-        (h_cam_huber_m, dv_road_samples_np, z_ground_road_samples_np)
+        (h_cam_huber_m, dv_road_samples_fullres_np, z_ground_road_samples_np, z_planar_unit_samples_np)
     """
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = (
+        points_3d.device
+        if (isinstance(points_3d, torch.Tensor) and points_3d.is_cuda)
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
 
     pts_t = (
         points_3d.to(device=device, dtype=torch.float32)
         if isinstance(points_3d, torch.Tensor)
         else torch.from_numpy(np.asarray(points_3d, dtype=np.float32)).to(device, non_blocking=True)
     )
-    mask_t = (
-        (road_mask.to(device=device) > 0)
-        if isinstance(road_mask, torch.Tensor)
-        else torch.from_numpy((np.asarray(road_mask) > 0)).to(device, non_blocking=True)
-    )
-    _, H, W = pts_t.shape
+    _, H_p, W_p = pts_t.shape
+    if H_p == 0 or W_p == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return None, empty, empty, empty
+
+    K = geom.intrinsics
+    orig_H, orig_W = int(K.height), int(K.width)
+    scale_x = float(orig_W) / float(W_p)
+    scale_y = float(orig_H) / float(H_p)
+    area_ratio = min(1.0, float(H_p * W_p) / max(1.0, float(orig_H * orig_W)))
+
+    if isinstance(road_mask, torch.Tensor):
+        if tuple(road_mask.shape[-2:]) != (H_p, W_p):
+            m_f = (road_mask > 0).to(device=device, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+            mask_t = torch.nn.functional.interpolate(m_f, size=(H_p, W_p), mode="nearest")[0, 0] > 0.5
+        else:
+            mask_t = road_mask.to(device=device) > 0
+    else:
+        rm_np = np.asarray(road_mask)
+        if rm_np.shape[:2] != (H_p, W_p):
+            rm_u8 = cv2.resize((rm_np > 0).astype(np.uint8), (W_p, H_p), interpolation=cv2.INTER_NEAREST)
+            mask_t = torch.from_numpy(rm_u8 > 0).to(device, non_blocking=True)
+        else:
+            mask_t = torch.from_numpy(rm_np > 0).to(device, non_blocking=True)
 
     n_c = torch.tensor(geom.n_c, dtype=torch.float32, device=device)
     f_c = torch.tensor(geom.f_c, dtype=torch.float32, device=device)
 
-    # Undistorted roll-tilted horizon v_hor(u) on GPU
-    u_cols = torch.arange(W, dtype=torch.float32, device=device)
+    # Map ViT grid pixel centers onto full-resolution (orig_W, orig_H) undistorted pixel coords
+    if (H_p, W_p) == (orig_H, orig_W):
+        u_cols = torch.arange(W_p, dtype=torch.float32, device=device)
+        v_rows = torch.arange(H_p, dtype=torch.float32, device=device)
+    else:
+        u_cols = (torch.arange(W_p, dtype=torch.float32, device=device) + 0.5) * scale_x - 0.5
+        v_rows = (torch.arange(H_p, dtype=torch.float32, device=device) + 0.5) * scale_y - 0.5
+
     phi = math.radians(geom.roll_deg)
-    slope = (geom.intrinsics.fy / geom.intrinsics.fx) * math.tan(phi)
+    slope = (K.fy / K.fx) * math.tan(phi)
     v_hor = float(geom.v_vp) + (u_cols - float(geom.u_vp)) * float(slope)
-    v_rows = torch.arange(H, dtype=torch.float32, device=device)
     dv_grid = v_rows[:, None] - v_hor[None, :]
+
+    x_n = (u_cols[None, :] - float(K.cx)) / float(K.fx)
+    y_n = (v_rows[:, None] - float(K.cy)) / float(K.fy)
+    d_y = n_c[0] * x_n + n_c[1] * y_n + n_c[2]
+    d_z = f_c[0] * x_n + f_c[1] * y_n + f_c[2]
+    z_planar_unit = d_z / torch.clamp(d_y, min=1e-5)
 
     # True 3D projection into road frame (handles tilted camera pitch + roll!)
     h_map = n_c[0] * pts_t[0] + n_c[1] * pts_t[1] + n_c[2] * pts_t[2]
     zg_map = f_c[0] * pts_t[0] + f_c[1] * pts_t[1] + f_c[2] * pts_t[2]
 
+    min_valid_px = max(30, int(round(200 * area_ratio)))
+    min_near_px = max(25, int(round(150 * area_ratio)))
+
     valid = (
         mask_t
         & (dv_grid >= 4.0)
+        & (d_y > 1e-4)
+        & (d_z > 1e-4)
         & torch.isfinite(h_map)
         & torch.isfinite(zg_map)
         & (zg_map >= 2.0)
@@ -427,37 +527,40 @@ def extract_gravity_aligned_road_stats_gpu(
         & (h_map > 0.2)
     )
     n_valid = int(valid.sum().item())
-    if n_valid < 200:
-        return None, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    if n_valid < min_valid_px:
+        empty = np.empty(0, dtype=np.float64)
+        return None, empty, empty, empty
 
-    # Near-field crisp zone [5 m, 18 m] for h_cam estimation
     near = valid & (zg_map >= near_z_range[0]) & (zg_map <= near_z_range[1])
-    if int(near.sum().item()) >= 150:
+    fallback_near = valid & (zg_map >= fallback_z_range[0]) & (zg_map <= fallback_z_range[1])
+    if int(near.sum().item()) >= min_near_px:
         h_samples = h_map[near].detach().cpu().numpy().astype(np.float64)
+    elif int(fallback_near.sum().item()) >= min_near_px:
+        h_samples = h_map[fallback_near].detach().cpu().numpy().astype(np.float64)
     else:
-        # Fallback to wider valid range if road starts further/closer
         h_samples = h_map[valid].detach().cpu().numpy().astype(np.float64)
 
-    # Trim extreme 5% tails before Huber M-estimation
-    if h_samples.size >= 40:
+    if h_samples.size >= 20:
         lo, hi = np.percentile(h_samples, [5, 95])
         h_trim = h_samples[(h_samples >= lo) & (h_samples <= hi)]
-        h_cam_est = _huber_location(h_trim) if h_trim.size >= 20 else float(np.median(h_samples))
+        h_cam_est = _huber_location(h_trim) if h_trim.size >= 12 else float(np.median(h_samples))
     else:
         h_cam_est = float(np.median(h_samples))
 
-    # Subsample up to 40,000 road pixels evenly on GPU for fast, ultra-smooth spline fitting
     dv_valid = dv_grid[valid]
     zg_valid = zg_map[valid]
+    zpu_valid = z_planar_unit[valid]
     if n_valid > 40000:
         step = max(1, n_valid // 40000)
         dv_valid = dv_valid[::step]
         zg_valid = zg_valid[::step]
+        zpu_valid = zpu_valid[::step]
 
     return (
         float(h_cam_est),
         dv_valid.detach().cpu().numpy().astype(np.float64),
         zg_valid.detach().cpu().numpy().astype(np.float64),
+        zpu_valid.detach().cpu().numpy().astype(np.float64),
     )
 
 
@@ -695,6 +798,79 @@ def assert_strict_iso_monotonicity(
             )
 
 
+def assert_nearfield_planar_consistency(
+    roi_dict: dict[str, Any],
+    tol_rel: float = 0.08,
+    distances_m: tuple[float, ...] = (9.0, 10.0),
+) -> None:
+    """Verify near-field drawn iso-distance polylines match PlanarRoadGeometry at optical center cx.
+
+    Reconstructs PlanarRoadGeometry from roi_dict's (intrinsics, k1, vanishing_point, roll_deg, h_cam_m).
+    For d in (9.0, 10.0), interpolates v_drawn(cx), v_planar(cx), and v_hor(cx). Whenever
+    v_planar(cx) < H - 15, asserts:
+        abs((v_drawn - v_hor) - (v_planar - v_hor)) / (v_planar - v_hor) <= tol_rel.
+    """
+    W = int(roi_dict["width"])
+    H = int(roi_dict["height"])
+    intr = roi_dict["intrinsics"]
+    vp = roi_dict["vanishing_point"]
+    K = CameraIntrinsics(
+        width=W,
+        height=H,
+        fx=float(intr["fx"]),
+        fy=float(intr["fy"]),
+        cx=float(intr["cx"]),
+        cy=float(intr["cy"]),
+        k1=float(roi_dict.get("k1", intr.get("k1", 0.0))),
+    )
+    geom = PlanarRoadGeometry(
+        intrinsics=K,
+        u_vp=float(vp["u"]),
+        v_vp=float(vp["v"]),
+        roll_deg=float(roi_dict.get("roll_deg", 0.0)),
+        h_cam_m=float(roi_dict["h_cam_m"]),
+    )
+
+    cx = K.cx
+    hor_pts = roi_dict.get("horizon_polyline", [])
+    if len(hor_pts) >= 2:
+        hor_arr = np.asarray(hor_pts, dtype=np.float64)
+        ord_h = np.argsort(hor_arr[:, 0])
+        v_hor_cx = float(np.interp(cx, hor_arr[ord_h, 0], hor_arr[ord_h, 1]))
+    else:
+        v_hor_cx = float(geom.horizon_v_undistorted(cx))
+
+    iso_map = roi_dict.get("iso_distance_polylines", {})
+    for d in distances_m:
+        key = f"{int(d)}m" if float(d).is_integer() else f"{d:g}m"
+        planar_pts = geom.iso_distance_polyline(float(d), num_points=48)
+        if len(planar_pts) < 2:
+            continue
+        p_arr = np.asarray(planar_pts, dtype=np.float64)
+        p_ord = np.argsort(p_arr[:, 0])
+        if not (p_arr[p_ord[0], 0] <= cx <= p_arr[p_ord[-1], 0]):
+            continue
+        v_planar_cx = float(np.interp(cx, p_arr[p_ord, 0], p_arr[p_ord, 1]))
+        if v_planar_cx >= H - 15.0:
+            continue
+
+        drawn_pts = iso_map.get(key, [])
+        assert len(drawn_pts) >= 2, f"Missing drawn near-field polyline at {key} (v_planar={v_planar_cx:.1f} < H-15)"
+        d_arr = np.asarray(drawn_pts, dtype=np.float64)
+        d_ord = np.argsort(d_arr[:, 0])
+        v_drawn_cx = float(np.interp(cx, d_arr[d_ord, 0], d_arr[d_ord, 1]))
+
+        dv_planar = v_planar_cx - v_hor_cx
+        dv_drawn = v_drawn_cx - v_hor_cx
+        assert dv_planar > 1.0, f"Invalid planar near-field dv={dv_planar:.2f} at {key}"
+        rel_err = abs(dv_drawn - dv_planar) / dv_planar
+        assert rel_err <= tol_rel, (
+            f"Near-field planar consistency violated at {key}: "
+            f"v_drawn={v_drawn_cx:.2f}, v_planar={v_planar_cx:.2f}, v_hor={v_hor_cx:.2f}, "
+            f"rel_err={rel_err:.4f} > {tol_rel:.4f}"
+        )
+
+
 def iso_polylines_from_depth_surface(
     z_surface: np.ndarray,
     cutoffs_m: list[float],
@@ -764,13 +940,16 @@ def measure_bev_lane_width_m(
     z_max_m: float = 22.0,
     res_m_per_px: float = 0.05,
 ) -> tuple[float | None, float]:
-    """Project the 6-22 m road corridor into metric Bird's-Eye-View (IPM) to measure ego-lane width.
+    """High-recall hybrid BEV (IPM) IRC 3.50 m lane-width meter.
 
-    Uses Mapillary `lane_marking_mask` directly when provided (Pathway B single-image mode),
-    or resolution-scaled adaptive white/yellow top-hat lane contrast (Pathway A video mode).
-
-    Returns:
-        (measured_lane_width_m, confidence_0_to_1)
+    1. Hybrid signal: ALWAYS computes normalized grayscale top-hat x bright-value lane paint
+       contrast inside dilated road_mask (ego_mask==0) and fuses `np.maximum(tophat_norm, lane_mask)`
+       so both semantic lane markings and faded Indian edge lines are visible.
+    2. Gap-proof overlapping 7.0 m slices: (6..13), (9..16), (12..19), (15..22) m so every slice
+       spans at least one 3.0 m dash of a 9.0 m highway cycle.
+    3. Offset-agnostic peak pairing: finds all prominent local SNR peaks across X in [-4.8, +4.8] m
+       (min separation 2.4 m) and selects the highest-SNR adjacent pair bounding/near the vehicle
+       (x_l <= 0.6, x_r >= -0.6, 2.4 <= x_r - x_l <= 4.8 m), requiring >= 2 slices within +/-0.30 m.
     """
     H, W = frame_bgr.shape[:2]
     bev_w = int(round((2.0 * x_span_m) / res_m_per_px))
@@ -782,73 +961,122 @@ def measure_bev_lane_width_m(
 
     u_map, v_map, valid = geom.ground_to_pixel(X_grid, Z_grid, apply_distortion=True)
     in_bounds = valid & (u_map >= 0) & (u_map < W - 1) & (v_map >= 0) & (v_map < H - 1)
-    if np.mean(in_bounds) < 0.25:
+    if np.mean(in_bounds) < 0.20:
         return None, 0.0
 
     map_x = np.where(in_bounds, u_map, -1.0).astype(np.float32)
     map_y = np.where(in_bounds, v_map, -1.0).astype(np.float32)
 
-    if lane_marking_mask is not None and np.count_nonzero(lane_marking_mask) >= 120:
-        src_signal = (lane_marking_mask > 0).astype(np.float32) * 255.0
+    # Always compute top-hat paint contrast inside dilated road_mask (never discarded!)
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    k_w = max(15, int(round(0.025 * W)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_w, 3))
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    val_mask = (hsv[:, :, 2] > 105).astype(np.float32)
+    th_sig = tophat.astype(np.float32) * val_mask
+    th_sig[ego_mask > 0] = 0.0
+    if road_mask is not None and np.count_nonzero(road_mask) > 500:
+        kd = max(7, int(round(0.012 * W)) | 1)
+        road_dil = cv2.dilate((road_mask > 0).astype(np.uint8), np.ones((kd, kd), np.uint8))
+        th_sig[road_dil == 0] = 0.0
+
+    pos_vals = th_sig[th_sig > 0]
+    p99 = float(np.percentile(pos_vals, 99.5)) if pos_vals.size >= 50 else 25.0
+    tophat_norm = np.clip(th_sig / max(p99, 18.0), 0.0, 1.0)
+
+    if lane_marking_mask is not None and np.count_nonzero(lane_marking_mask) >= 40:
+        lane_sig = ((lane_marking_mask > 0) & (ego_mask == 0)).astype(np.float32)
+        src_signal = np.maximum(tophat_norm, lane_sig) * 255.0
     else:
-        # Resolution-scaled adaptive white/yellow lane paint extractor in image space
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        k_w = max(15, int(round(0.025 * W)) | 1)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_w, 3))
-        tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-        # Boost bright white/yellow lane markings while suppressing dark shadows
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        val_mask = (hsv[:, :, 2] > 110).astype(np.float32)
-        src_signal = tophat.astype(np.float32) * val_mask
-        src_signal[ego_mask > 0] = 0.0
-        if road_mask is not None and np.count_nonzero(road_mask) > 500:
-            # Dilate road mask slightly so kerb-side edge lines are included
-            kd = max(7, int(round(0.008 * W)) | 1)
-            road_dil = cv2.dilate((road_mask > 0).astype(np.uint8), np.ones((kd, kd), np.uint8))
-            src_signal[road_dil == 0] = 0.0
+        src_signal = tophat_norm * 255.0
 
     bev_sig = cv2.remap(src_signal, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     bev_ego = cv2.remap((ego_mask > 0).astype(np.float32), map_x, map_y, interpolation=cv2.INTER_NEAREST, borderValue=1)
     bev_sig[bev_ego > 0.5] = 0.0
 
-    # Integrate lane signal longitudinally along Z (parallel lane markings create sharp vertical peaks!)
-    col_profile = np.mean(bev_sig, axis=0)
-    # Smooth slightly (~0.15 m Gaussian) to merge dashed lane jitter without blurring adjacent lanes
-    col_smooth = cv2.GaussianBlur(col_profile.reshape(1, -1).astype(np.float32), (7, 1), 0).ravel()
+    search_idx = np.flatnonzero((xs >= -4.8) & (xs <= 4.8))
+    if search_idx.size < 20:
+        return None, 0.0
+    xs_s = xs[search_idx]
+    local_r = max(3, int(round(0.35 / res_m_per_px)))
 
-    # Noise floor from median background
-    bg = float(np.median(col_smooth))
-    mad = float(np.median(np.abs(col_smooth - bg))) + 1e-4
-    snr_profile = (col_smooth - bg) / max(mad * 1.4826, 1.5)
+    # Four overlapping 7.0 m longitudinal slices (guaranteed to cover >= 1 dash of 3m+6m=9m cycle!)
+    slice_edges = [(6.0, 13.0), (9.0, 16.0), (12.0, 19.0), (15.0, 22.0)]
+    slice_measurements: list[tuple[float, float]] = []
 
-    # Search for primary left lane boundary in [-3.4m, -0.7m] and right lane boundary in [+0.7m, +3.4m]
-    left_idx = np.flatnonzero((xs >= -3.4) & (xs <= -0.7))
-    right_idx = np.flatnonzero((xs >= 0.7) & (xs <= 3.4))
-    if left_idx.size == 0 or right_idx.size == 0:
+    for z_lo, z_hi in slice_edges:
+        row_mask = (zs >= z_lo) & (zs < z_hi)
+        if np.count_nonzero(row_mask) < 8:
+            continue
+        sub_bev = bev_sig[row_mask, :]
+        col_prof = np.mean(sub_bev, axis=0)
+        col_smooth = cv2.GaussianBlur(col_prof.reshape(1, -1).astype(np.float32), (7, 1), 0).ravel()
+
+        prof_s = col_smooth[search_idx]
+        bg = float(np.median(prof_s))
+        mad = float(np.median(np.abs(prof_s - bg))) + 1e-4
+        snr = (prof_s - bg) / max(mad * 1.4826, 2.0)
+
+        # Find all prominent local maxima (SNR >= 2.5) and apply greedy 1D NMS (min sep 1.2 m for candidates)
+        cand_peaks: list[tuple[float, float]] = []  # (snr, x_m)
+        for k in range(local_r, len(snr) - local_r):
+            val = float(snr[k])
+            if val < 2.5:
+                continue
+            win_seg = snr[k - local_r : k + local_r + 1]
+            if val >= float(np.max(win_seg)) - 1e-6:
+                cand_peaks.append((val, float(xs_s[k])))
+
+        cand_peaks.sort(key=lambda item: -item[0])
+        peaks: list[tuple[float, float]] = []
+        for val, x_m in cand_peaks:
+            if all(abs(x_m - px) >= 1.2 for _, px in peaks):
+                peaks.append((val, x_m))
+        if len(peaks) < 2:
+            continue
+
+        # Pair prominent peaks bounding/near the ego vehicle (x_l <= 0.6, x_r >= -0.6, width in [2.4, 4.8] m)
+        peaks_x = sorted(peaks, key=lambda item: item[1])
+        best_pair: tuple[float, float, float] | None = None  # (score, width_m, min_snr)
+        for a in range(len(peaks_x)):
+            snr_l, xl = peaks_x[a]
+            if xl > 0.6:
+                continue
+            for b in range(a + 1, len(peaks_x)):
+                snr_r, xr = peaks_x[b]
+                if xr < -0.6:
+                    continue
+                w_m = xr - xl
+                if not (2.4 <= w_m <= 5.6):
+                    continue
+                straddle_bonus = 1.20 if (xl <= 0.2 and xr >= -0.2) else 1.0
+                score = (min(snr_l, snr_r) + 0.25 * (snr_l + snr_r)) * straddle_bonus
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, w_m, min(snr_l, snr_r))
+
+        if best_pair is not None:
+            _, lane_w, min_snr = best_pair
+            slice_conf = float(np.clip(min_snr / 10.0, 0.25, 0.95))
+            slice_measurements.append((lane_w, slice_conf))
+
+    if len(slice_measurements) < 2:
         return None, 0.0
 
-    # Find local maxima on left and right sides
-    def _best_peak(indices: np.ndarray) -> tuple[float, float] | None:
-        sub = snr_profile[indices]
-        if sub.size < 3:
-            return None
-        best_i = int(np.argmax(sub))
-        peak_snr = float(sub[best_i])
-        if peak_snr < 3.2:
-            return None
-        return float(xs[indices[best_i]]), peak_snr
+    widths = np.array([m[0] for m in slice_measurements], dtype=np.float64)
+    confs = np.array([m[1] for m in slice_measurements], dtype=np.float64)
+    best_cluster = np.zeros(len(widths), dtype=bool)
+    for w_c in widths:
+        clust = np.abs(widths - w_c) <= 0.30
+        if np.count_nonzero(clust) > np.count_nonzero(best_cluster):
+            best_cluster = clust
 
-    lp = _best_peak(left_idx)
-    rp = _best_peak(right_idx)
-    if lp is None or rp is None:
+    if int(np.count_nonzero(best_cluster)) < 2:
         return None, 0.0
 
-    lane_w = rp[0] - lp[0]
-    if not (2.2 <= lane_w <= 5.4):
-        return None, 0.0
-
-    conf = float(np.clip(min(lp[1], rp[1]) / 12.0, 0.25, 0.95))
-    return round(float(lane_w), 3), round(conf, 3)
+    med_width = float(np.median(widths[best_cluster]))
+    mean_conf = float(np.mean(confs[best_cluster]))
+    return round(med_width, 3), round(mean_conf, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -874,18 +1102,21 @@ def encode_coco_rle(binary_mask: np.ndarray) -> dict[str, Any]:
 
 
 def decode_coco_rle(rle: dict[str, Any]) -> np.ndarray:
-    """Decode COCO uncompressed RLE back into a (H, W) uint8 binary mask (0 or 1)."""
+    """Decode COCO uncompressed RLE back into a (H, W) uint8 binary mask (0 or 1) via vectorized NumPy."""
     h, w = int(rle["size"][0]), int(rle["size"][1])
     counts = rle.get("counts", [])
-    flat = np.zeros(h * w, dtype=np.uint8)
-    idx = 0
-    val = 0
-    for run in counts:
-        run_i = int(run)
-        if val == 1 and run_i > 0:
-            flat[idx : idx + run_i] = 1
-        idx += run_i
-        val = 1 - val
+    if not counts:
+        return np.zeros((h, w), dtype=np.uint8)
+    runs = np.asarray(counts, dtype=np.int64)
+    vals = np.zeros(runs.size, dtype=np.uint8)
+    vals[1::2] = 1
+    flat = np.repeat(vals, runs)
+    total = h * w
+    if flat.size != total:
+        out = np.zeros(total, dtype=np.uint8)
+        n_copy = min(flat.size, total)
+        out[:n_copy] = flat[:n_copy]
+        flat = out
     return flat.reshape((h, w), order="F")
 
 
@@ -1038,7 +1269,13 @@ def build_ignore_mask(
             u_vals = np.concatenate((u_vals, [float(W - 1)]))
             v_bot = np.concatenate((v_bot, [v_bot[-1]]))
 
-        v_top = np.clip(v_vp + (u_vals - u_vp) * slope - margin_px, 0.0, float(H - 1))
+        hor_pts = roi_dict.get("horizon_polyline", [])
+        if len(hor_pts) >= 2:
+            hor_arr = np.asarray(hor_pts, dtype=np.float64)
+            ord_h = np.argsort(hor_arr[:, 0])
+            v_top = np.clip(np.interp(u_vals, hor_arr[ord_h, 0], hor_arr[ord_h, 1]) - margin_px, 0.0, float(H - 1))
+        else:
+            v_top = np.clip(v_vp + (u_vals - u_vp) * slope - margin_px, 0.0, float(H - 1))
         v_bot = np.clip(np.maximum(v_bot, v_top + 1.0), 0.0, float(H - 1))
 
         top_pts = [[round(float(u), 2), round(float(v), 2)] for u, v in zip(u_vals, v_top)]

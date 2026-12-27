@@ -430,6 +430,20 @@ def _extract_osd_from_crop(
             best_parsed.osd_timestamp is not None or (best_parsed.lat is not None and best_parsed.lon is not None)
         )
 
+    if is_cp_f86c_crop or best_parsed.is_cp_plus:
+        # Tier 1A/1B already scanned raw + dark-outline tight halves; run at most the 2 highest-yield
+        # full det+rec enhancers for severe white-bonnet glare instead of 4 sequential det+rec passes!
+        if _eval_candidate(_enhance_dark_outline(base_crop)):
+            return best_parsed, best_boxes
+        if bg_median_crop is not None:
+            bg_base = cv2.resize(
+                bg_median_crop, (base_crop.shape[1], base_crop.shape[0]), interpolation=cv2.INTER_AREA
+            )
+            _eval_candidate(_enhance_with_bg_diff(base_crop, bg_base))
+        else:
+            _eval_candidate(_enhance_clahe(base_crop))
+        return best_parsed, best_boxes
+
     if _eval_candidate(base_crop):
         return best_parsed, best_boxes
     if _eval_candidate(_enhance_clahe(base_crop)):
@@ -602,7 +616,13 @@ def smooth_speed_series(
     median_window: int = 5,
     max_valid_speed: float = 160.0,
 ) -> list[float | None]:
-    """Reject single-frame OCR speed glitches via physical acceleration bounds + temporal median."""
+    """Spike-only OCR speed cleaner: rejects unphysical glitches WITHOUT flattening real braking/accel ramps.
+
+    1. Rejects isolated OCR spikes where |v[i] - local_median| > max_accel_kmh_per_s * dt * 1.5.
+    2. Interpolates ONLY rejected/missing samples within <= 3.0 s of valid measurements.
+    3. Applies at most a gentle [0.2, 0.6, 0.2] 3-point de-quantization kernel on steady segments
+       (|v[i+1] - v[i-1]| <= 4.0 km/h) so true speed transitions (e.g. 35 -> 38 -> 41 km/h) stay intact.
+    """
     n = len(raw_speeds)
     if n == 0:
         return []
@@ -622,20 +642,21 @@ def smooth_speed_series(
         val = float(arr[valid_idx[0]])
         return [val if np.isfinite(x) else None for x in arr]
 
+    # Step 1: Reject isolated unphysical OCR spikes relative to immediate local neighborhood
     cleaned = arr.copy()
     win = max(3, int(median_window) | 1)
     half = win // 2
     for i in valid_idx:
         lo = max(0, i - half)
         hi = min(n, i + half + 1)
-        neighbors = arr[lo:hi]
-        neighbors = neighbors[np.isfinite(neighbors)]
-        if neighbors.size >= 3:
+        neighbors = [arr[j] for j in range(lo, hi) if j != i and np.isfinite(arr[j])]
+        if len(neighbors) >= 2:
             med = float(np.median(neighbors))
             dt_ref = max(1.0, float(ts[min(n - 1, i + 1)] - ts[max(0, i - 1)]) / 2.0)
             if abs(arr[i] - med) > max_accel_kmh_per_s * dt_ref * 1.5:
                 cleaned[i] = np.nan
 
+    # Step 2: Interpolate ONLY missing or spike-rejected gaps <= 3.0 s
     valid_clean = np.flatnonzero(np.isfinite(cleaned))
     if valid_clean.size >= 2:
         interp = np.interp(ts, ts[valid_clean], cleaned[valid_clean])
@@ -645,18 +666,25 @@ def smooth_speed_series(
                 if nearest_dt <= 3.0:
                     cleaned[i] = interp[i]
 
+    # Step 3: Enforce physical acceleration bound & light [0.2, 0.6, 0.2] de-quantization on steady runs only
     finite_mask = np.isfinite(cleaned)
     smoothed = cleaned.copy()
     if np.count_nonzero(finite_mask) >= 3:
-        filled = np.interp(ts, ts[finite_mask], cleaned[finite_mask])
-        med_arr = median_filter(filled, size=min(win, n), mode="nearest")
+        # Bound any residual unphysical step jump on valid series
         for i in range(1, n):
-            dt = max(0.1, float(ts[i] - ts[i - 1]))
-            max_dv = max_accel_kmh_per_s * dt
-            dv = med_arr[i] - med_arr[i - 1]
-            if abs(dv) > max_dv:
-                med_arr[i] = med_arr[i - 1] + math.copysign(max_dv, dv)
-        smoothed = np.where(finite_mask, med_arr, np.nan)
+            if np.isfinite(smoothed[i]) and np.isfinite(smoothed[i - 1]):
+                dt = max(0.1, float(ts[i] - ts[i - 1]))
+                max_dv = max_accel_kmh_per_s * dt
+                dv = smoothed[i] - smoothed[i - 1]
+                if abs(dv) > max_dv:
+                    smoothed[i] = smoothed[i - 1] + math.copysign(max_dv, dv)
+
+        out_arr = smoothed.copy()
+        for i in range(1, n - 1):
+            if np.isfinite(smoothed[i - 1]) and np.isfinite(smoothed[i]) and np.isfinite(smoothed[i + 1]):
+                if abs(smoothed[i + 1] - smoothed[i - 1]) <= 4.0:
+                    out_arr[i] = 0.2 * smoothed[i - 1] + 0.6 * smoothed[i] + 0.2 * smoothed[i + 1]
+        smoothed = np.where(finite_mask, out_arr, np.nan)
 
     return [round(float(v), 2) if np.isfinite(v) else None for v in smoothed]
 
@@ -828,16 +856,46 @@ def extract_video_telemetry(
         if in_seg:
             moving_intervals.append((seg_start, min(meta.duration_s, records[-1].timestamp_s + 1.0)))
 
-    steady_windows: list[tuple[float, float, float]] = []
-    if len(records) >= 2:
+    # Build steady_windows strictly from raw_speed_kmh across [i-1, i, i+1] (+ i+2 when available)
+    # so 1 Hz GPS Doppler lag during braking/acceleration never enters LK physics!
+    def _collect_raw_steady(min_speed_kmh: float) -> list[tuple[float, float, float]]:
+        out_w: list[tuple[float, float, float]] = []
+        n_r = len(records)
+        if n_r < 3:
+            return out_w
+        for i in range(1, n_r - 1):
+            idxs = [i - 1, i, i + 1]
+            if i + 2 < n_r:
+                idxs.append(i + 2)
+            raw_vals = [records[k].raw_speed_kmh for k in idxs]
+            if any(v is None for v in raw_vals):
+                continue
+            r_floats = [float(v) for v in raw_vals if v is not None]
+            # Reject single-frame spike already flagged by smooth_speed_series
+            if records[i].speed_kmh is None or abs(r_floats[1] - float(records[i].speed_kmh)) > 4.0:
+                continue
+            spread = max(r_floats) - min(r_floats)
+            mean_spd = float(np.mean(r_floats[:3]))
+            if mean_spd >= min_speed_kmh and spread <= 3.0:
+                win_start = records[i].timestamp_s
+                win_end = min(meta.duration_s - 0.1, win_start + cfg.osd.steady_window_duration_s)
+                if win_end - win_start >= 0.5:
+                    out_w.append((win_start, win_end, round(mean_spd, 2)))
+        return out_w
+
+    steady_windows = _collect_raw_steady(cfg.osd.steady_min_speed_kmh)
+    # Slow hill/urban clip fallback (12-22 km/h) if no >= 22 km/h raw-steady windows exist
+    if not steady_windows:
+        steady_windows = _collect_raw_steady(12.0)
+    # Last-resort fallback for very short clips or sparse raw OCR
+    if not steady_windows and len(records) >= 2:
         for i in range(len(records) - 1):
             r0 = records[i]
             r1 = records[i + 1]
             if r0.speed_kmh is None or r1.speed_kmh is None:
                 continue
             mean_spd = 0.5 * (r0.speed_kmh + r1.speed_kmh)
-            std_spd = abs(r1.speed_kmh - r0.speed_kmh) / 2.0
-            if mean_spd >= cfg.osd.steady_min_speed_kmh and std_spd <= cfg.osd.steady_speed_std_max_kmh:
+            if mean_spd >= 12.0 and abs(r1.speed_kmh - r0.speed_kmh) <= 3.0:
                 win_start = r0.timestamp_s
                 win_end = min(meta.duration_s - 0.1, win_start + cfg.osd.steady_window_duration_s)
                 if win_end - win_start >= 0.5:

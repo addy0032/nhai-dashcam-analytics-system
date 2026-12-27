@@ -31,16 +31,29 @@ from .geometry import (
     CameraIntrinsics,
     PlanarRoadGeometry,
     assert_strict_iso_monotonicity,
+    build_road_corridor_mask,
+    compute_road_apex_v,
     encode_coco_rle,
     extract_gravity_aligned_road_stats_gpu,
     fit_horizon_anchored_iso_polylines,
     mask_to_polygons,
     measure_bev_lane_width_m,
+    undistort_mask,
 )
 from .ocr_telemetry import VideoTelemetryResult, extract_video_telemetry
-from .video_io import VideoMetadata, probe_video, read_frame_burst, read_frame_bursts_batch
+from .video_io import (
+    VideoMetadata,
+    probe_video,
+    read_flow_pairs_with_full_first,
+    read_frame_burst,
+    read_frame_bursts_batch,
+    read_frame_bursts_with_ts,
+)
 from .vision_models import (
+    MapillarySegOutput,
+    UniDepthOutput,
     run_geocalib_batch,
+    run_mapillary_segmentation_batch,
     run_mapillary_segmentation_single,
     run_unidepth_batch,
 )
@@ -67,7 +80,9 @@ class PreparedVideoCPUStage:
     telemetry: VideoTelemetryResult
     resolved_profile: str
     ego_flow_full: np.ndarray  # (H, W) uint8 border-anchored flow mask (before semantic guard / OSD union)
+    hood_opaque_full: np.ndarray  # (H, W) uint8 high-gradient opaque striped/painted hood mask
     valid_flow_pairs: int
+    flow_asym_samples: list[tuple[float, float]]  # (timestamp_s, lateral_flow_asymmetry)
     straight_frames: list[np.ndarray]
     rep_frame_bgr: np.ndarray
     cpu_time_s: float
@@ -104,19 +119,40 @@ def _sample_timestamps_in_intervals(
     return out
 
 
-def _compute_contiguous_v_bonnet(ego_no_osd: np.ndarray) -> int:
-    """Find lowest unobstructed road row above a contiguous bottom-anchored bonnet in central 30% width.
+def _compute_contiguous_v_bonnet(
+    ego_no_osd: np.ndarray,
+    osd_boxes_xyxy: list[list[int]] | None = None,
+) -> int:
+    """Find lowest unobstructed road row above a contiguous bottom-anchored bonnet.
 
-    Scanning upward from the bottom border (`H-1`) prevents isolated upper noise pixels from
-    producing spurious low `v_bonnet_norm` (e.g., 0.706 on 1080p vs 0.964 on 2K).
+    - In video mode (`osd_boxes_xyxy` provided), evaluates central columns `[0.35*W, 0.75*W]`
+      outside the bottom-left OSD X-span so OSD text alone on hoodless clips (0000016, 0000028)
+      yields `v_bonnet = H - 1`.
+    - In single-image mode (`osd_boxes_xyxy is None`, called before OSD union in `image_calibrator.py`),
+      scans `[0.35*W, 0.96*W]` so right-corner pickup/car bonnets (`g0010`, `g0012`) preserve
+      their true `v_bonnet ~ 0.955`.
     """
     H, W = ego_no_osd.shape[:2]
     c1, c2 = int(round(0.35 * W)), int(round(0.65 * W))
+    if osd_boxes_xyxy is None:
+        r1, r2 = int(round(0.35 * W)), int(round(0.96 * W))
+        sample_cols = list(range(r1, r2, max(1, (r2 - r1) // 60)))
+    else:
+        osd_x_ranges: list[tuple[int, int]] = []
+        for ox1, oy1, ox2, oy2 in osd_boxes_xyxy:
+            if oy2 >= int(round(0.85 * H)):
+                osd_x_ranges.append(
+                    (max(0, int(ox1) - int(round(0.01 * W))), min(W, int(ox2) + int(round(0.01 * W))))
+                )
+        cand_cols = list(range(int(round(0.35 * W)), int(round(0.75 * W)), max(1, int(round(0.40 * W)) // 40)))
+        non_osd_cols = [c for c in cand_cols if not any(x1 <= c <= x2 for x1, x2 in osd_x_ranges)]
+        sample_cols = non_osd_cols if len(non_osd_cols) >= 8 else list(range(c1, c2, max(1, (c2 - c1) // 32)))
+
     min_bonnet_px = max(8, int(round(0.015 * H)))
     max_bonnet_top = int(round(0.70 * H))
 
     bonnet_tops: list[int] = []
-    for col in range(c1, c2, max(1, (c2 - c1) // 32)):
+    for col in sample_cols:
         col_vals = ego_no_osd[:, col]
         # Must actually touch bottom border band (bottom 2%)
         if not np.any(col_vals[int(round(0.98 * H)) :] > 0):
@@ -140,24 +176,36 @@ def _compute_contiguous_v_bonnet(ego_no_osd: np.ndarray) -> int:
     return H - 1
 
 
-def _compute_dis_flow_pair(item: tuple[float, list[np.ndarray]]) -> tuple[float, np.ndarray, np.ndarray, float, float] | None:
-    t_s, frames = item
-    if len(frames) < 2:
-        return None
-    g0 = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY)
-    g1 = cv2.cvtColor(frames[1], cv2.COLOR_BGR2GRAY)
-    dis = _get_dis_flow()
+def _compute_dis_flow_pair(
+    item: tuple[float, np.ndarray, np.ndarray],
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float] | None:
+    t_s, bgr0, g1_in = item
+    g0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2GRAY)
+    g1 = cv2.cvtColor(g1_in, cv2.COLOR_BGR2GRAY) if g1_in.ndim == 3 else g1_in
+    # Create a fresh stateless DIS instance per pair so multi-threaded execution is 100% deterministic
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setUseSpatialPropagation(True)
     flow = dis.calc(g0, g1, None)
-    mag = np.hypot(flow[:, :, 0], flow[:, :, 1]).astype(np.float32)
+    flow_vy = flow[:, :, 1].astype(np.float32)
+    mag = np.hypot(flow[:, :, 0], flow_vy).astype(np.float32)
 
     work_h, work_w = g0.shape[:2]
+    # Slice bottom-28% hood/road-reference strip (with 2-px overlap for exact 3x3 Sobel border)
+    y0_hood = int(0.72 * work_h)
+    y0_grad = max(0, y0_hood - 2)
+    g0_strip_f32 = g0[y0_grad:, :].astype(np.float32)
+    gx = cv2.Sobel(g0_strip_f32, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g0_strip_f32, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag_strip = np.hypot(gx, gy).astype(np.float32)
+    bgr0_strip = bgr0[y0_hood:, :, :]
+
     lower_mag = float(np.percentile(mag[int(work_h * 0.55) : int(work_h * 0.88), :], 75))
     band_u = flow[int(work_h * 0.55) : int(work_h * 0.85), :, 0]
     half_w = work_w // 2
     left_u = float(np.median(band_u[:, :half_w]))
     right_u = float(np.median(band_u[:, half_w:]))
     asym = abs(left_u + right_u) / (abs(left_u) + abs(right_u) + 0.5)
-    return t_s, g0, mag, lower_mag, asym
+    return t_s, bgr0_strip, g0, mag, flow_vy, grad_mag_strip, lower_mag, asym
 
 
 def prepare_video_cpu_stage(
@@ -165,12 +213,13 @@ def prepare_video_cpu_stage(
     cfg: PipelineConfig,
     camera_profile: str = "auto",
     output_dir: Path | str | None = None,
+    output_stem: str | None = None,
 ) -> PreparedVideoCPUStage:
     """Run all CPU/NVDEC work for a clip (1 Hz telemetry, DIS optical flow, straight-frame decode)."""
     t0 = time.perf_counter()
     vpath = Path(video_path)
     meta = probe_video(vpath)
-    stem = vpath.stem
+    stem = output_stem or vpath.stem
     csv_out = (Path(output_dir) / f"{stem}_telemetry.csv") if output_dir else None
 
     # Stage 1: Fast in-FFmpeg NVDEC cropped 1 Hz telemetry
@@ -187,22 +236,28 @@ def prepare_video_cpu_stage(
 
     max_pairs = min(vc.ego_mask_num_pairs, max(12, int(round(meta.duration_s * 1.2))))
     cand_times = _sample_timestamps_in_intervals(telemetry.moving_intervals_s, max_pairs, meta.duration_s)
-    burst_pairs = read_frame_bursts_batch(vpath, cand_times, num_frames=2, resize_wh=work_wh, meta=meta)
+    # Single-pass PyAV decode yields BOTH 960x540 DIS flow pairs AND full-res frame 0s for straight_frames!
+    decoded_pairs = read_flow_pairs_with_full_first(vpath, cand_times, work_wh=work_wh, meta=meta)
+    full_by_ts: dict[float, np.ndarray] = {t_s: fb0 for t_s, fb0, _, _ in decoded_pairs}
+    flow_inputs: list[tuple[float, np.ndarray, np.ndarray]] = [
+        (t_s, wb0, wg1) for t_s, _, wb0, wg1 in decoded_pairs
+    ]
+    fallback_frame_bgr = decoded_pairs[0][1] if decoded_pairs else None
+    del decoded_pairs
 
-    fallback_frame_bgr = burst_pairs[0][1][0] if (burst_pairs and burst_pairs[0][1]) else None
-
-    n_workers = min(4, max(1, (os.cpu_count() or 4) // 4), max(1, len(burst_pairs)))
-    if n_workers > 1 and len(burst_pairs) >= 6:
+    n_workers = min(4, max(1, (os.cpu_count() or 4) // 4), max(1, len(flow_inputs)))
+    if n_workers > 1 and len(flow_inputs) >= 6:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            flow_results = list(pool.map(_compute_dis_flow_pair, burst_pairs))
+            flow_results = list(pool.map(_compute_dis_flow_pair, flow_inputs))
     else:
-        flow_results = [_compute_dis_flow_pair(bp) for bp in burst_pairs]
+        flow_results = [_compute_dis_flow_pair(bp) for bp in flow_inputs]
+    del flow_inputs
 
-    static_count = np.zeros((work_h, work_w), dtype=np.float32)
-    flow_sum = np.zeros((work_h, work_w), dtype=np.float32)
-    gray_mean = np.zeros((work_h, work_w), dtype=np.float64)
-    gray_m2 = np.zeros((work_h, work_w), dtype=np.float64)
-    valid_pairs = 0
+    valid_bgrs: list[np.ndarray] = []
+    valid_grays: list[np.ndarray] = []
+    valid_mags: list[np.ndarray] = []
+    valid_vys: list[np.ndarray] = []
+    valid_grads: list[np.ndarray] = []
     straight_candidates: list[tuple[float, float]] = []
 
     static_thresh_px = vc.ego_static_flow_max_px * w_scale
@@ -210,72 +265,408 @@ def prepare_video_cpu_stage(
     for res in flow_results:
         if res is None:
             continue
-        t_s, g0, mag, lower_mag, asym = res
+        t_s, bgr0, g0, mag, flow_vy, grad_mag, lower_mag, asym = res
         if lower_mag < 1.1 * w_scale:
             continue
-        valid_pairs += 1
-        static_count += (mag < static_thresh_px).astype(np.float32)
-        flow_sum += mag
-        g0_f = g0.astype(np.float64)
-        delta = g0_f - gray_mean
-        gray_mean += delta / valid_pairs
-        gray_m2 += delta * (g0_f - gray_mean)
+        valid_bgrs.append(bgr0)
+        valid_grays.append(g0)
+        valid_mags.append(mag)
+        valid_vys.append(flow_vy)
+        valid_grads.append(grad_mag)
         straight_candidates.append((asym, t_s))
 
+    valid_pairs = len(valid_grays)
     ego_work = np.zeros((work_h, work_w), dtype=np.uint8)
+    hood_opaque_work = np.zeros((work_h, work_w), dtype=np.uint8)
     if valid_pairs >= 4:
-        static_freq = static_count / float(valid_pairs)
-        mean_flow = flow_sum / float(valid_pairs)
-        temporal_std = np.sqrt(np.maximum(0.0, gray_m2 / max(1, valid_pairs - 1)))
+        g_stack = np.stack(valid_grays, axis=0).astype(np.float32)
+        m_stack = np.stack(valid_mags, axis=0)
+        vy_stack = np.stack(valid_vys, axis=0)
+        grad_stack = np.stack(valid_grads, axis=0)
+
+        static_freq = np.mean(m_stack < static_thresh_px, axis=0)
+        mean_flow = np.mean(m_stack, axis=0)
+        med_mag = np.median(m_stack, axis=0)
+        med_vy = np.median(vy_stack, axis=0)
+        temporal_std = np.std(g_stack, axis=0)
+        gray_mean = np.mean(g_stack, axis=0)
+
+        # Slice ROI band [y0_hood:, :] before np.median sorts (never sort the top 72% sky pixels!)
+        y0_hood = int(0.72 * work_h)
+        y0_grad = max(0, y0_hood - 2)
+        g_med_strip = np.median(g_stack[:, y0_grad:, :], axis=0)
+        G_med_strip = np.hypot(
+            cv2.Sobel(g_med_strip, cv2.CV_32F, 1, 0, ksize=3),
+            cv2.Sobel(g_med_strip, cv2.CV_32F, 0, 1, ksize=3),
+        )
+        med_G_strip = np.median(grad_stack, axis=0)
+        ep_med_strip = G_med_strip / (med_G_strip + 3.0)
 
         raw_static = (
             (static_freq >= max(0.78, vc.ego_persistence_thresh))
             & (mean_flow < static_thresh_px * 1.15)
             & (temporal_std < 18.0)
-        ).astype(np.uint8)
+        )
+        # Bottom-2.5% optical-flow temporal_std relaxation: catch glossy painted bonnet slivers
+        # reflecting sky brightness changes (e.g., 0000016 blue hood corner) without color heuristics
+        bot_edge_y = int(0.975 * work_h)
+        glossy_bot = np.zeros_like(raw_static, dtype=bool)
+        glossy_bot[bot_edge_y:, :] = (
+            (static_freq[bot_edge_y:, :] >= 0.85)
+            & (mean_flow[bot_edge_y:, :] < static_thresh_px)
+            & (temporal_std[bot_edge_y:, :] < 42.0)
+        )
 
-        k_cl = max(5, int(round(9 * w_scale)) | 1)
-        k_op = max(3, int(round(5 * w_scale)) | 1)
-        raw_static = cv2.morphologyEx(raw_static, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_cl, k_cl)))
-        raw_static = cv2.morphologyEx(raw_static, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_op, k_op)))
+        # Bottom-25% physics-based stationary edge-persistence + zero-median-vertical-flow rule for
+        # striped/glossy RPV hoods (supports Delhi-Meerut striped hoods & 25%-tall Himachal hoods!)
+        hood_band_y = int(0.75 * work_h)
+        rel_hb = hood_band_y - y0_grad
+        stat_edge = np.zeros_like(raw_static, dtype=bool)
+        stat_edge[hood_band_y:, :] = (
+            (ep_med_strip[rel_hb:, :] >= 0.68)
+            & (G_med_strip[rel_hb:, :] >= 16.0)
+            & (np.abs(med_vy[hood_band_y:, :]) < 0.55 * w_scale)
+            & (med_mag[hood_band_y:, :] < 1.75 * w_scale)
+        )
+        # Local neighborhood flow check rejects semi-transparent windshield reflections over moving
+        # asphalt (e.g. 0000025 above OSD) and isolated road lane markings flanked by moving asphalt;
+        # outer sloping bottom-6% hood corners are handled separately by skirt_cand below.
+        kw_nb = max(15, int(round(45 * w_scale)) | 1)
+        kh_nb = max(5, int(round(9 * w_scale)) | 1)
+        local_med_mag = cv2.blur(med_mag, (kw_nb, kh_nb))
+        stat_edge &= local_med_mag < (1.85 * w_scale)
 
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(raw_static, connectivity=8)
+        # CIE Lab Road-Color Transparency Veto on bottom-28% strip (subsampled <= 28 moving frames):
+        # Distinguish opaque painted/striped/cloth hoods (0000048 blue/white/orange, 0000025 red/orange)
+        # from semi-transparent windshield reflections (0000025 center lane) and blurry raindrops over
+        # gray road asphalt (0000028 bottom-right), which transmit the neutral road Lab color underneath.
+        if len(valid_bgrs) > 28:
+            sub_idxs = np.linspace(0, len(valid_bgrs) - 1, 28, dtype=int)
+            bgr_sub = [valid_bgrs[int(k)] for k in sub_idxs]
+        else:
+            bgr_sub = valid_bgrs
+        bgr_med_strip = np.median(np.stack(bgr_sub, axis=0), axis=0).astype(np.uint8)
+        lab_strip = cv2.cvtColor(bgr_med_strip, cv2.COLOR_BGR2Lab).astype(np.float32)
+        L_s, a_s, b_s = lab_strip[:, :, 0], lab_strip[:, :, 1], lab_strip[:, :, 2]
+
+        ry1_s, ry2_s = 0, int(0.84 * work_h) - y0_hood
+        rx1, rx2 = int(0.30 * work_w), int(0.70 * work_w)
+        road_ref_mask = med_vy[y0_hood + ry1_s : y0_hood + ry2_s, rx1:rx2] > (1.2 * w_scale)
+        if int(np.count_nonzero(road_ref_mask)) < 150:
+            # Low-horizon mountain fallback (e.g. 0000028 v_vp ~ 0.75)
+            ry1_s, ry2_s = int(0.76 * work_h) - y0_hood, int(0.90 * work_h) - y0_hood
+            road_ref_mask = med_vy[y0_hood + ry1_s : y0_hood + ry2_s, rx1:rx2] > (0.35 * w_scale)
+        if int(np.count_nonzero(road_ref_mask)) >= 30:
+            L_road_med = float(np.median(L_s[ry1_s:ry2_s, rx1:rx2][road_ref_mask]))
+            a_road_med = float(np.median(a_s[ry1_s:ry2_s, rx1:rx2][road_ref_mask]))
+            b_road_med = float(np.median(b_s[ry1_s:ry2_s, rx1:rx2][road_ref_mask]))
+        else:
+            L_road_med = float(np.median(L_s[ry1_s:ry2_s, rx1:rx2]))
+            a_road_med = float(np.median(a_s[ry1_s:ry2_s, rx1:rx2]))
+            b_road_med = float(np.median(b_s[ry1_s:ry2_s, rx1:rx2]))
+
+        chroma_diff_s = np.hypot(a_s - a_road_med, b_s - b_road_med)
+        dL_road_s = L_s - L_road_med
+        is_non_asphalt_s = (
+            (chroma_diff_s >= 10.5)
+            | (dL_road_s >= 24.0)
+            | (L_s < min(55.0, L_road_med - 28.0))
+        )
+        is_road_colored_s = (chroma_diff_s < 10.0) & (dL_road_s < 22.0) & (L_s >= min(55.0, L_road_med - 28.0))
+        non_asphalt_near_s = (
+            cv2.dilate(
+                is_non_asphalt_s.astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            )
+            > 0
+        )
+        road_color_veto = np.zeros((work_h, work_w), dtype=bool)
+        road_color_veto[y0_hood:, :] = is_road_colored_s & (~non_asphalt_near_s)
+
+        # Build tight Stage-1 OSD mask: exclude OSD text pixels from seeding hoods or static blobs
+        osd_work_mask = np.zeros((work_h, work_w), dtype=bool)
+        osd_col_end = 0
+        if telemetry.has_osd and telemetry.osd_boxes_xyxy:
+            sx_osd = work_w / float(meta.width)
+            sy_osd = work_h / float(meta.height)
+            px_o = int(round(cfg.osd.mask_pad_x_norm * work_w)) + 2
+            py_o = int(round(cfg.osd.mask_pad_y_norm * work_h)) + 2
+            for ox1, oy1, ox2, oy2 in telemetry.osd_boxes_xyxy:
+                wx1 = max(0, int(round(ox1 * sx_osd)) - px_o)
+                wy1 = max(0, int(round(oy1 * sy_osd)) - py_o)
+                wx2 = min(work_w, int(round(ox2 * sx_osd)) + px_o)
+                wy2 = min(work_h, int(round(oy2 * sy_osd)) + py_o)
+                osd_work_mask[wy1:wy2, wx1:wx2] = True
+                if wy2 >= int(0.85 * work_h):
+                    osd_col_end = max(osd_col_end, wx2)
+            if osd_col_end > 0:
+                osd_col_end = max(osd_col_end, int(round(0.54 * work_w)))
+
+        stat_edge_seed = stat_edge & (~osd_work_mask) & (~road_color_veto)
+        raw_static[osd_work_mask] = False
+        glossy_bot[osd_work_mask] = False
+        glossy_bot[road_color_veto] = False
+        raw_static_bot = raw_static & (~road_color_veto)
+
         border_px_y = max(3, int(round(vc.ego_border_band_norm * work_h)))
-        border_px_x = max(3, int(round(vc.ego_border_band_norm * work_w)))
         max_bot_y = int(round((1.0 - vc.ego_max_bottom_fraction) * work_h))
         max_top_y = int(round(vc.ego_max_top_fraction * work_h))
         max_side_w = int(round(vc.ego_max_side_fraction * work_w))
         min_comp_area = max(35, int(round(80 * area_scale)))
 
-        for cid in range(1, num_labels):
-            area = int(stats[cid, cv2.CC_STAT_AREA])
+        # First evaluate Pathway 2 bottom-touching dark/non-asphalt static structures so their non-OSD
+        # right-side height can also inform the OSD envelope cap (e.g. 0000025 EMERGENCY cloth at y ~ 0.948).
+        k_cl = max(5, int(round(9 * w_scale)) | 1)
+        k_op = max(3, int(round(5 * w_scale)) | 1)
+
+        bot_static_u8 = (raw_static_bot | glossy_bot).astype(np.uint8)
+        bot_static_u8 = cv2.morphologyEx(
+            bot_static_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_cl, k_cl))
+        )
+        bot_static_u8 = cv2.morphologyEx(
+            bot_static_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_op, k_op))
+        )
+        num_bl, b_labels, b_stats, _ = cv2.connectedComponentsWithStats(bot_static_u8, connectivity=8)
+        for cid in range(1, num_bl):
+            area = int(b_stats[cid, cv2.CC_STAT_AREA])
             if area < min_comp_area:
                 continue
-            x = int(stats[cid, cv2.CC_STAT_LEFT])
-            y = int(stats[cid, cv2.CC_STAT_TOP])
-            w = int(stats[cid, cv2.CC_STAT_WIDTH])
-            h = int(stats[cid, cv2.CC_STAT_HEIGHT])
-
-            touches_bottom = (y + h) >= (work_h - border_px_y)
-            touches_top = y <= border_px_y
-            touches_left = x <= border_px_x
-            touches_right = (x + w) >= (work_w - border_px_x)
-            if not (touches_bottom or touches_top or touches_left or touches_right):
-                continue
-
-            comp = labels == cid
-            if touches_bottom:
-                comp_clipped = comp.copy()
+            y = int(b_stats[cid, cv2.CC_STAT_TOP])
+            w = int(b_stats[cid, cv2.CC_STAT_WIDTH])
+            h = int(b_stats[cid, cv2.CC_STAT_HEIGHT])
+            if (y + h) >= (work_h - border_px_y):
+                comp_clipped = (b_labels == cid).copy()
                 if y < max_bot_y and w > max_side_w:
                     comp_clipped[:max_bot_y, :] = False
                 ego_work[comp_clipped] = 1
-            elif (touches_left or touches_right) and w <= max_side_w and (y + h) >= int(work_h * 0.55):
+
+        # Pathway 1 (Bottom-anchored opaque/striped hood via locally bridged non-asphalt stat_edge_seed):
+        kw_hood = max(21, int(round(55 * w_scale)) | 1)
+        kh_hood = max(5, int(round(9 * w_scale)) | 1)
+        hood_bridged = (
+            cv2.morphologyEx(
+                stat_edge_seed.astype(np.uint8),
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw_hood, kh_hood)),
+            )
+            > 0
+        )
+        hood_bridged &= (med_mag < 2.25 * w_scale) & (np.abs(med_vy) < 0.65 * w_scale)
+        hood_bridged[:max_bot_y, :] = False
+
+        # Bridge across wider shaded white/blue paint stripes under/around OSD when flanked by
+        # non-asphalt hood stripes (55x7 close on ~road_color_veto), while pure gray road under OSD stays False
+        non_asphalt_osd = (
+            cv2.morphologyEx(
+                (~road_color_veto).astype(np.uint8),
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw_hood, 7)),
+            )
+            > 0
+        )
+        osd_bridge = (
+            osd_work_mask
+            & non_asphalt_osd
+            & (med_mag < 2.20 * w_scale)
+            & (np.abs(med_vy) < 0.65 * w_scale)
+        )
+        osd_bridge[:max_bot_y, :] = False
+
+        # Envelope Height Cap Above OSD: compute 10th-percentile top y of verified bottom-touching
+        # non-OSD hood columns (x >= 0.54 * work_w), filling zero-flow paint downward below right-side
+        # hood_bridged stripes first so striped hoods (0000048) register their true upper arch (y ~ 0.908)
+        # while low cloth hoods (0000025 y ~ 0.948) cap OSD columns at y >= 0.936!
+        y_min_over_osd = max_bot_y
+        if osd_col_end > 0:
+            non_osd_x0 = max(osd_col_end, int(round(0.54 * work_w)))
+            right_hood_union = (ego_work > 0) | hood_bridged
+            for cx_fill in range(non_osd_x0, work_w):
+                ys_hb = np.flatnonzero(hood_bridged[:, cx_fill])
+                if ys_hb.size >= 1:
+                    yt_hb = max(max_bot_y, int(ys_hb[0]))
+                    zf_col = (np.abs(med_vy[yt_hb:work_h, cx_fill]) < 0.70 * w_scale) & (
+                        med_mag[yt_hb:work_h, cx_fill] < 2.30 * w_scale
+                    )
+                    right_hood_union[yt_hb:work_h, cx_fill] |= zf_col
+            rh_u8 = right_hood_union.astype(np.uint8)
+            n_rh, rh_lbl, rh_st, _ = cv2.connectedComponentsWithStats(rh_u8, connectivity=8)
+            rh_bot = np.zeros_like(right_hood_union, dtype=bool)
+            for rcid in range(1, n_rh):
+                ry = int(rh_st[rcid, cv2.CC_STAT_TOP])
+                rh = int(rh_st[rcid, cv2.CC_STAT_HEIGHT])
+                if (ry + rh) >= (work_h - border_px_y) and int(rh_st[rcid, cv2.CC_STAT_AREA]) >= min_comp_area:
+                    rh_bot |= rh_lbl == rcid
+            right_tops: list[int] = []
+            for cx_r in range(non_osd_x0, work_w):
+                ys_r = np.flatnonzero(rh_bot[:, cx_r])
+                if ys_r.size >= 1:
+                    right_tops.append(max(max_bot_y, int(ys_r[0])))
+            if len(right_tops) >= 5:
+                y_top_non_osd = int(round(float(np.percentile(right_tops, 10))))
+                y_min_over_osd = max(max_bot_y, y_top_non_osd - int(round(0.012 * work_h)))
+            else:
+                y_min_over_osd = work_h
+            if y_min_over_osd > max_bot_y:
+                osd_bridge[: min(work_h, y_min_over_osd), :osd_col_end] = False
+                hood_bridged[: min(work_h, y_min_over_osd), :osd_col_end] = False
+
+        hood_conn_u8 = (hood_bridged | osd_bridge).astype(np.uint8)
+        hood_conn_u8 = cv2.morphologyEx(
+            hood_conn_u8,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (max(9, int(round(21 * w_scale)) | 1), max(5, int(round(11 * w_scale)) | 1))
+            ),
+        )
+        hood_conn_u8 &= (
+            ((med_mag < 2.30 * w_scale) & (np.abs(med_vy) < 0.70 * w_scale)) | osd_bridge
+        ).astype(np.uint8)
+        hood_conn_u8[:max_bot_y, :] = 0
+
+        min_seed_px = max(35, int(round(60 * area_scale)))
+        n_hl, h_labels, h_stats, _ = cv2.connectedComponentsWithStats(hood_conn_u8, connectivity=8)
+        for cid in range(1, n_hl):
+            area = int(h_stats[cid, cv2.CC_STAT_AREA])
+            if area < min_comp_area:
+                continue
+            x = int(h_stats[cid, cv2.CC_STAT_LEFT])
+            y = int(h_stats[cid, cv2.CC_STAT_TOP])
+            w = int(h_stats[cid, cv2.CC_STAT_WIDTH])
+            h = int(h_stats[cid, cv2.CC_STAT_HEIGHT])
+            # Strictly require bottom-border contact AND genuine non-OSD, non-asphalt hood edge seeds
+            if (y + h) < (work_h - border_px_y):
+                continue
+            comp = h_labels == cid
+            if int(np.count_nonzero(comp & stat_edge_seed)) < min_seed_px:
+                continue
+
+            # Extract column-wise upper envelope strictly from verified hood_bridged columns
+            x_end = min(work_w, x + w)
+            col_tops = np.full(x_end - x, -1, dtype=np.int32)
+            for idx_c, col_x in enumerate(range(x, x_end)):
+                ys_c = np.flatnonzero(comp[:, col_x] & hood_bridged[:, col_x])
+                if ys_c.size >= 1:
+                    col_tops[idx_c] = max(max_bot_y, int(ys_c[0]))
+            valid_cols = np.flatnonzero(col_tops >= 0)
+            if valid_cols.size >= 5:
+                c_first, c_last = int(valid_cols[0]), int(valid_cols[-1])
+                span_cols = np.arange(c_first, c_last + 1)
+                env_interp = np.interp(span_cols, valid_cols, col_tops[valid_cols].astype(np.float32))
+                win_med = max(5, int(round(9 * w_scale)) | 1)
+                if env_interp.size >= win_med:
+                    pad_m = win_med // 2
+                    ep = np.pad(env_interp, pad_m, mode="edge")
+                    env_interp = np.array(
+                        [np.median(ep[k : k + win_med]) for k in range(env_interp.size)], dtype=np.float32
+                    )
+
+                # Smooth convex-arch upper envelope (lower convex hull in y-down image coords) across
+                # verified hood shoulders, snapped strictly to zero-vertical-flow hood pixels so shaded
+                # mid-hood paint bands (e.g. 0000048 x=0.45..0.70) fill cleanly without touching road!
+                hull_pts: list[tuple[int, float]] = []
+                for sx_i, sy_f in zip(span_cols.tolist(), env_interp.tolist()):
+                    while len(hull_pts) >= 2:
+                        x1_h, y1_h = hull_pts[-2]
+                        x2_h, y2_h = hull_pts[-1]
+                        # Cross product <= 0 pops interior U-shaped dips (larger y) to keep the upper visual arch (smaller y)
+                        if (x2_h - x1_h) * (sy_f - y1_h) - (y2_h - y1_h) * (sx_i - x1_h) <= 0.0:
+                            hull_pts.pop()
+                        else:
+                            break
+                    hull_pts.append((int(sx_i), float(sy_f)))
+                hx_arr = np.array([p[0] for p in hull_pts], dtype=np.float32)
+                hy_arr = np.array([p[1] for p in hull_pts], dtype=np.float32)
+                max_lift_px = float(max(4, int(round(0.035 * work_h))))
+                env_hull = np.maximum(np.interp(span_cols, hx_arr, hy_arr), env_interp - max_lift_px)
+
+                for local_i, rel_x in enumerate(span_cols):
+                    col_x = x + int(rel_x)
+                    y_raw_c = max(max_bot_y, int(round(float(env_interp[local_i]))))
+                    y_cand_c = max(max_bot_y, int(round(float(env_hull[local_i]))))
+                    if osd_col_end > 0 and col_x < osd_col_end:
+                        y_raw_c = max(y_raw_c, y_min_over_osd)
+                        y_cand_c = max(y_cand_c, y_min_over_osd)
+                    # Walk down from convex-arch candidate to first true zero-flow hood pixel
+                    y_top_c = y_raw_c
+                    if y_cand_c < y_raw_c and y_cand_c < work_h:
+                        zf_arch = (np.abs(med_vy[y_cand_c:y_raw_c, col_x]) < 0.55 * w_scale) & (
+                            med_mag[y_cand_c:y_raw_c, col_x] < 1.85 * w_scale
+                        )
+                        zf_hits = np.flatnonzero(zf_arch)
+                        if zf_hits.size >= 1:
+                            y_top_c = y_cand_c + int(zf_hits[0])
+                    if y_top_c >= work_h:
+                        continue
+                    fill_ok = (
+                        (
+                            (np.abs(med_vy[y_top_c:work_h, col_x]) < 0.70 * w_scale)
+                            & (med_mag[y_top_c:work_h, col_x] < 2.30 * w_scale)
+                        )
+                        | osd_bridge[y_top_c:work_h, col_x]
+                    )
+                    hood_opaque_work[y_top_c:work_h, col_x] |= fill_ok.astype(np.uint8)
+                    ego_work[y_top_c:work_h, col_x] |= fill_ok.astype(np.uint8)
+
+                # Extend outer bottom-6% sloping hood corners (e.g. rightmost blue stripe x=0.88..0.93)
+                # strictly through contiguous low-flow NON-ASPHALT pixels below y >= 0.94 * work_h
+                skirt_y = max(max_bot_y, int(round(0.94 * work_h)))
+                skirt_cand = np.zeros((work_h, work_w), dtype=np.uint8)
+                skirt_cand[skirt_y:, :] = (
+                    (np.abs(med_vy[skirt_y:, :]) < 0.55 * w_scale)
+                    & (med_mag[skirt_y:, :] < 2.25 * w_scale)
+                    & (~road_color_veto[skirt_y:, :])
+                ).astype(np.uint8)
+                skirt_seed = hood_opaque_work > 0
+                n_sk, sk_lbl, _, _ = cv2.connectedComponentsWithStats(
+                    ((skirt_cand > 0) | skirt_seed).astype(np.uint8), connectivity=8
+                )
+                for sid in range(1, n_sk):
+                    scomp = sk_lbl == sid
+                    if np.any(scomp & skirt_seed):
+                        add_skirt = scomp & (skirt_cand > 0)
+                        hood_opaque_work[add_skirt] = 1
+                        ego_work[add_skirt] = 1
+
+        # Pathway 2b (Strict dark opaque side A-pillars & top mirror mounts from raw_static ONLY):
+
+        side_top_u8 = raw_static.astype(np.uint8)
+        side_top_u8 = cv2.morphologyEx(
+            side_top_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_cl, k_cl))
+        )
+        side_top_u8 = cv2.morphologyEx(
+            side_top_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_op, k_op))
+        )
+        min_pillar_h = max(24, int(round(0.10 * work_h)))
+        num_sl, s_labels, s_stats, _ = cv2.connectedComponentsWithStats(side_top_u8, connectivity=8)
+        for cid in range(1, num_sl):
+            area = int(s_stats[cid, cv2.CC_STAT_AREA])
+            if area < min_comp_area:
+                continue
+            x = int(s_stats[cid, cv2.CC_STAT_LEFT])
+            y = int(s_stats[cid, cv2.CC_STAT_TOP])
+            w = int(s_stats[cid, cv2.CC_STAT_WIDTH])
+            h = int(s_stats[cid, cv2.CC_STAT_HEIGHT])
+
+            touches_left = x <= 2
+            touches_right = (x + w) >= (work_w - 2)
+            touches_top = y <= 2
+            comp = s_labels == cid
+            if (
+                (touches_left or touches_right)
+                and w <= max_side_w
+                and h >= min_pillar_h
+                and (y + h) >= int(work_h * 0.55)
+                and float(np.mean(gray_mean[comp])) < 85.0
+            ):
                 ego_work[comp] = 1
             elif touches_top and (y + h) <= max_top_y and w <= int(work_w * 0.35):
                 if float(np.mean(gray_mean[comp])) < 105.0:
                     ego_work[comp] = 1
 
     ego_flow_full = (cv2.resize(ego_work, (meta.width, meta.height), interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8)
+    hood_opaque_full = (
+        cv2.resize(hood_opaque_work, (meta.width, meta.height), interpolation=cv2.INTER_NEAREST) > 0
+    ).astype(np.uint8)
 
     straight_only = [t for asym, t in straight_candidates if asym <= vc.straight_flow_asymmetry_max]
     if len(straight_only) < 6:
@@ -290,15 +681,19 @@ def prepare_video_cpu_stage(
     else:
         straight_times = straight_only
 
-    straight_bursts = read_frame_bursts_batch(vpath, straight_times, num_frames=1, resize_wh=None, meta=meta)
-    straight_frames = [b[0] for _, b in straight_bursts if b]
+    straight_frames = [full_by_ts[t] for t in straight_times if t in full_by_ts]
+    if len(straight_frames) < len(straight_times):
+        missing_ts = [t for t in straight_times if t not in full_by_ts]
+        extra_bursts = read_frame_bursts_batch(vpath, missing_ts, num_frames=1, resize_wh=None, meta=meta)
+        straight_frames.extend([b[0] for _, b in extra_bursts if b])
+    full_by_ts.clear()
     if not straight_frames:
         rep_t = min(2.0, meta.duration_s * 0.5)
         rep_b = read_frame_burst(vpath, rep_t, num_frames=1, resize_wh=None, meta=meta)
         if rep_b:
             straight_frames = [rep_b[0]]
         elif fallback_frame_bgr is not None:
-            straight_frames = [cv2.resize(fallback_frame_bgr, (meta.width, meta.height))]
+            straight_frames = [fallback_frame_bgr]
         else:
             raise RuntimeError(f"Could not decode frames from {vpath}")
 
@@ -309,7 +704,9 @@ def prepare_video_cpu_stage(
         telemetry=telemetry,
         resolved_profile=resolved_profile,
         ego_flow_full=ego_flow_full,
+        hood_opaque_full=hood_opaque_full,
         valid_flow_pairs=valid_pairs,
+        flow_asym_samples=[(t_s, asym) for asym, t_s in straight_candidates],
         straight_frames=straight_frames,
         rep_frame_bgr=rep_frame_bgr,
         cpu_time_s=round(time.perf_counter() - t0, 2),
@@ -328,6 +725,8 @@ def _detect_road_lines_undistorted(
     ego_mask: np.ndarray,
     v_vp_init: float,
     v_bonnet: int,
+    road_corridor_mask: np.ndarray | None = None,
+    v_road_apex: float | None = None,
 ) -> list[tuple[float, float, float, float, float]]:
     """Detect lane/kerb line segments at a canonical 1280px width for strict 2K <-> 1080p invariance."""
     H, W = frame_bgr.shape[:2]
@@ -339,22 +738,36 @@ def _detect_road_lines_undistorted(
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
     small = cv2.resize(frame_bgr, (sw, sh), interpolation=interp) if sw != W else frame_bgr
     ego_s = cv2.resize(ego_mask, (sw, sh), interpolation=cv2.INTER_NEAREST) if sw != W else ego_mask
+    corridor_s = (
+        (cv2.resize(road_corridor_mask, (sw, sh), interpolation=cv2.INTER_NEAREST) if sw != W else road_corridor_mask)
+        if road_corridor_mask is not None
+        else None
+    )
 
     K_s = K.scaled_to(sw, sh)
     if abs(K_s.k1) > 1e-5:
         dist = np.array([K_s.k1, 0.0, 0.0, 0.0], dtype=np.float64)
         small = cv2.undistort(small, K_s.as_matrix(), dist)
         ego_s = cv2.undistort(ego_s, K_s.as_matrix(), dist)
+        if corridor_s is not None:
+            corridor_s = cv2.undistort(corridor_s, K_s.as_matrix(), dist)
 
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 45, 140)
 
-    y_top = int(np.clip((v_vp_init - 0.04 * H) * scale, 0, sh - 1))
+    # Semantically gated by road_corridor_mask (which excludes overhead viaducts, buildings, and cliffs)
+    if corridor_s is not None and v_road_apex is not None:
+        y_top_raw = min(v_vp_init + 0.01 * H, v_road_apex - 0.015 * H)
+    else:
+        y_top_raw = v_vp_init + 0.015 * H
+    y_top = int(np.clip(y_top_raw * scale, 0, sh - 1))
     y_bot = int(np.clip(v_bonnet * scale, y_top + 12, sh))
     roi_mask = np.zeros_like(edges)
     roi_mask[y_top:y_bot, :] = 255
     roi_mask[ego_s > 0] = 0
+    if corridor_s is not None:
+        roi_mask[corridor_s == 0] = 0
     edges = cv2.bitwise_and(edges, roi_mask)
 
     lines = cv2.HoughLinesP(
@@ -392,17 +805,59 @@ def refine_vanishing_point_ransac(
     v_vp_init: float,
     v_bonnet: int,
     cfg: PipelineConfig,
+    road_corridor_mask: np.ndarray | None = None,
+    mode: str = "video",
+    v_road_apex: float | None = None,
+    apex_blocked_by_traffic: bool = False,
 ) -> tuple[float, float, int]:
-    """Refine (u_vp, v_vp) via weighted RANSAC intersection of lane/kerb lines across frames."""
+    """Refine (u_vp, v_vp) via weighted RANSAC intersection of semantically gated lane/kerb lines."""
     H, W = K.height, K.width
     all_lines: list[tuple[float, float, float, float, float]] = []
     step = max(1, len(frames_bgr) // 12)
     for f in frames_bgr[::step]:
-        all_lines.extend(_detect_road_lines_undistorted(f, K, ego_mask, v_vp_init, v_bonnet))
+        all_lines.extend(
+            _detect_road_lines_undistorted(
+                f,
+                K,
+                ego_mask,
+                v_vp_init,
+                v_bonnet,
+                road_corridor_mask=road_corridor_mask,
+                v_road_apex=v_road_apex,
+            )
+        )
 
-    if len(all_lines) < 10:
-        return u_vp_init, v_vp_init, 0
+    is_single = mode == "single_image"
+    min_total_in = 12 if is_single else 10
+    min_side_in = 2 if is_single else 3
 
+    def _apply_single_apex_guards(
+        u_val: float, v_val: float, used_ransac: bool, n_in_cur: int = 0
+    ) -> tuple[float, float]:
+        if not (is_single and v_road_apex is not None):
+            return u_val, v_val
+        # True geometric invariant: if single-frame RANSAC intersects curved foreground kerbs/rumble strips
+        # well below BOTH GeoCalib's horizon AND the visible far-road apex (e.g. g0010 U-turn flare: +0.028*H
+        # below GeoCalib and +0.052*H below road apex with <20 inliers), reject back to GeoCalib's horizon!
+        flare_tol = 0.022 * H if n_in_cur >= 20 else 0.014 * H
+        if used_ransac and v_val > max(v_vp_init + flare_tol, v_road_apex + flare_tol):
+            u_val, v_val = u_vp_init, v_vp_init
+            used_ransac = False
+        # Floor guard MUST stay active even when apex_blocked_by_traffic is True (true VP lies above vehicle tyres!)
+        floor_tol = 0.018 * H if (used_ransac and n_in_cur >= 20) else 0.008 * H
+        floor_v = max(v_vp_init + 0.006 * H, v_road_apex + floor_tol)
+        v_val = min(v_val, floor_v)
+        # Upper tree/sky guard ONLY when NOT blocked by traffic and RANSAC fell back
+        if (not apex_blocked_by_traffic) and (not used_ransac) and v_val < (v_road_apex - 0.018 * H):
+            v_val = v_road_apex - 0.010 * H
+        return u_val, float(np.clip(v_val, cfg.geometry.v_vp_norm_min * H, cfg.geometry.v_vp_norm_max * H))
+
+    if len(all_lines) < min_total_in:
+        u_out, v_out = _apply_single_apex_guards(u_vp_init, v_vp_init, used_ransac=False)
+        return u_out, v_out, 0
+
+    # Deterministic canonical line ordering so 1-px mask shifts do not permute fixed-seed RANSAC trials
+    all_lines.sort(key=lambda seg: (round(seg[1], 1), round(seg[0], 1), round(seg[3], 1), round(seg[2], 1)))
     arr = np.asarray(all_lines, dtype=np.float64)
     x1, y1, x2, y2, lengths = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
     mx = 0.5 * (x1 + x2)
@@ -419,15 +874,30 @@ def refine_vanishing_point_ransac(
     slopes = dy / np.where(np.abs(dx) < 1e-6, 1e-6, dx)
     left_idx = np.flatnonzero(slopes < -0.18)
     right_idx = np.flatnonzero(slopes > 0.18)
-    if left_idx.size < 3 or right_idx.size < 3:
-        return u_vp_init, v_vp_init, 0
+    if left_idx.size < min_side_in or right_idx.size < min_side_in:
+        u_out, v_out = _apply_single_apex_guards(u_vp_init, v_vp_init, used_ransac=False)
+        return u_out, v_out, 0
 
-    u_min = cfg.geometry.u_vp_norm_min * W
-    u_max = cfg.geometry.u_vp_norm_max * W
     v_min = cfg.geometry.v_vp_norm_min * H
     v_max = cfg.geometry.v_vp_norm_max * H
-    v_lo = max(v_min, v_vp_init - 0.14 * H)
-    v_hi = min(v_max, v_vp_init + 0.14 * H)
+    if is_single:
+        # Unified semantically-gated bounds: allows standalone mountain frames (e.g. Ramban) to reach bridge deck
+        u_min = max(cfg.geometry.u_vp_norm_min * W, 0.32 * W)
+        u_max = min(cfg.geometry.u_vp_norm_max * W, 0.68 * W)
+        v_lo = max(v_min, v_vp_init - 0.06 * H)
+        v_hi_base = v_vp_init + 0.10 * H
+        if v_road_apex is not None:
+            v_hi_base = max(v_hi_base, v_road_apex + 0.02 * H)
+        v_hi = min(v_max, v_hi_base)
+    else:
+        # Video mode with semantic road_corridor_mask: allow steeper mountain bridge horizons up to v_max
+        u_min = max(cfg.geometry.u_vp_norm_min * W, 0.34 * W)
+        u_max = min(cfg.geometry.u_vp_norm_max * W, 0.66 * W)
+        v_lo = max(v_min, v_vp_init - 0.07 * H)
+        v_hi_base = v_vp_init + 0.16 * H
+        if v_road_apex is not None:
+            v_hi_base = max(v_hi_base, v_road_apex + 0.02 * H)
+        v_hi = min(v_max, v_hi_base)
 
     rng = np.random.default_rng(12345)
     n_trials = min(450, left_idx.size * right_idx.size)
@@ -454,7 +924,7 @@ def refine_vanishing_point_ransac(
         inliers = sin_err < ang_thresh_sin
         n_l = int(np.count_nonzero(inliers[left_idx]))
         n_r = int(np.count_nonzero(inliers[right_idx]))
-        if n_l < 3 or n_r < 3:
+        if n_l < min_side_in or n_r < min_side_in:
             continue
         score = float(np.sum(lengths[inliers])) * (1.0 + 0.25 * min(n_l, n_r) / max(n_l, n_r))
         if score > best_score:
@@ -463,8 +933,9 @@ def refine_vanishing_point_ransac(
             best_inliers = inliers
 
     n_in = int(np.count_nonzero(best_inliers))
-    if n_in < 10:
-        return u_vp_init, v_vp_init, n_in
+    if n_in < min_total_in:
+        u_out, v_out = _apply_single_apex_guards(u_vp_init, v_vp_init, used_ransac=False)
+        return u_out, v_out, n_in
 
     w_in = lengths[best_inliers]
     A = np.column_stack([a[best_inliers], b[best_inliers]])
@@ -472,9 +943,11 @@ def refine_vanishing_point_ransac(
     W_sqrt = np.sqrt(w_in)[:, None]
     sol, _, _, _ = np.linalg.lstsq(A * W_sqrt, rhs * W_sqrt[:, 0], rcond=None)
     u_ref, v_ref = float(sol[0]), float(sol[1])
-    if u_min <= u_ref <= u_max and v_lo <= v_ref <= v_hi:
-        return u_ref, v_ref, n_in
-    return best_vp[0], best_vp[1], n_in
+    if not (u_min <= u_ref <= u_max and v_lo <= v_ref <= v_hi):
+        u_ref, v_ref = best_vp[0], best_vp[1]
+
+    u_ref, v_ref = _apply_single_apex_guards(u_ref, v_ref, used_ransac=True, n_in_cur=n_in)
+    return u_ref, v_ref, n_in
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +1003,172 @@ def _seed_stratified_road_features(
     return np.concatenate(all_pts, axis=0)
 
 
+def _estimate_local_nearfield_vp(
+    frames_pair: list[np.ndarray],
+    K: CameraIntrinsics,
+    ego_guard_mask: np.ndarray,
+    road_corridor_mask: np.ndarray,
+    u_vp_global: float,
+    v_vp_global: float,
+    v_bonnet: int,
+) -> float:
+    """Estimate local near-field (v >= v_vp + 0.06*H) lane VP so distant ramps do not bias LK dz_u."""
+    H, W = K.height, K.width
+    lines: list[tuple[float, float, float, float, float]] = []
+    v_near_start = v_vp_global + 0.045 * H
+    for f in frames_pair:
+        lines.extend(
+            _detect_road_lines_undistorted(
+                f, K, ego_guard_mask, v_near_start, v_bonnet, road_corridor_mask=road_corridor_mask
+            )
+        )
+    if len(lines) < 8:
+        return v_vp_global
+
+    lines.sort(key=lambda seg: (round(seg[1], 1), round(seg[0], 1), round(seg[3], 1), round(seg[2], 1)))
+    arr = np.asarray(lines, dtype=np.float64)
+    x1, y1, x2, y2, lengths = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+    mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    dx, dy = x2 - x1, y2 - y1
+    norm = np.hypot(dx, dy) + 1e-8
+    ux, uy = dx / norm, dy / norm
+    a, b = -uy, ux
+    c = -(a * mx + b * my)
+
+    slopes = dy / np.where(np.abs(dx) < 1e-6, 1e-6, dx)
+    l_idx = np.flatnonzero(slopes < -0.18)
+    r_idx = np.flatnonzero(slopes > 0.18)
+    if l_idx.size < 2 or r_idx.size < 2:
+        return v_vp_global
+
+    u_lo, u_hi = u_vp_global - 0.06 * W, u_vp_global + 0.06 * W
+    v_lo, v_hi = v_vp_global - 0.02 * H, v_vp_global + 0.035 * H
+    ang_sin = math.sin(math.radians(2.8))
+    rng = np.random.default_rng(777)
+    n_trials = min(200, l_idx.size * r_idx.size)
+    best_score = -1.0
+    best_in = np.zeros(len(lines), dtype=bool)
+    best_v = v_vp_global
+
+    for _ in range(n_trials):
+        i = int(l_idx[rng.integers(0, l_idx.size)])
+        j = int(r_idx[rng.integers(0, r_idx.size)])
+        det = a[i] * b[j] - a[j] * b[i]
+        if abs(det) < 0.15:
+            continue
+        vx = (b[i] * c[j] - b[j] * c[i]) / det
+        vy = (c[i] * a[j] - c[j] * a[i]) / det
+        if not (u_lo <= vx <= u_hi and v_lo <= vy <= v_hi):
+            continue
+        rx, ry = vx - mx, vy - my
+        sin_err = np.abs(ux * ry - uy * rx) / (np.hypot(rx, ry) + 1e-8)
+        inl = sin_err < ang_sin
+        if int(np.count_nonzero(inl[l_idx])) < 2 or int(np.count_nonzero(inl[r_idx])) < 2:
+            continue
+        sc = float(np.sum(lengths[inl]))
+        if sc > best_score:
+            best_score = sc
+            best_in = inl
+            best_v = float(vy)
+
+    if int(np.count_nonzero(best_in)) < 8:
+        return v_vp_global
+
+    w_in = np.sqrt(lengths[best_in])[:, None]
+    sol, _, _, _ = np.linalg.lstsq(np.column_stack([a[best_in], b[best_in]]) * w_in, -c[best_in] * w_in[:, 0], rcond=None)
+    v_loc = float(sol[1]) if (v_lo <= float(sol[1]) <= v_hi) else best_v
+    return float(0.70 * v_loc + 0.30 * v_vp_global)
+
+
+def _estimate_horizon_pitch_shift(
+    grays: list[np.ndarray],
+    v_vp_win: float,
+    ego_guard_mask: np.ndarray,
+    dyn_start_dil: np.ndarray,
+    dyn_end_dil: np.ndarray,
+    lk_params: dict[str, Any],
+    y_offset: int = 0,
+    full_H: int = 0,
+) -> float:
+    """Measure inter-frame vertical camera pitch bounce dv_pitch on static far-field points near horizon."""
+    H_sl, W = grays[0].shape[:2]
+    H_ref = full_H if full_H > 0 else H_sl
+    v_vp_loc = v_vp_win - float(y_offset)
+    y1 = max(2, int(round(v_vp_loc - 0.07 * H_ref)))
+    y2 = min(H_sl - 2, int(round(v_vp_loc + 0.07 * H_ref)))
+    if y2 - y1 < 16:
+        return 0.0
+
+    ego_sl = ego_guard_mask[y_offset : y_offset + H_sl, :]
+    dyn_s_sl = dyn_start_dil[y_offset : y_offset + H_sl, :]
+    dyn_e_sl = dyn_end_dil[y_offset : y_offset + H_sl, :]
+
+    far_mask = np.zeros((H_sl, W), dtype=np.uint8)
+    far_mask[y1:y2, int(0.05 * W) : int(0.95 * W)] = 255
+    far_mask[ego_sl > 0] = 0
+    far_mask[dyn_s_sl > 0] = 0
+    if np.count_nonzero(far_mask) < 300:
+        return 0.0
+
+    pts0 = cv2.goodFeaturesToTrack(
+        grays[0],
+        maxCorners=60,
+        qualityLevel=0.01,
+        minDistance=max(8, int(round(0.008 * W))),
+        mask=far_mask,
+        blockSize=5,
+    )
+    if pts0 is None or len(pts0) < 8:
+        return 0.0
+
+    pts_curr = pts0.astype(np.float32)
+    alive = np.ones(len(pts_curr), dtype=bool)
+    n_steps = len(grays) - 1
+    for k in range(n_steps):
+        ia = np.flatnonzero(alive)
+        if ia.size < 8:
+            return 0.0
+        pn, st_f, _ = cv2.calcOpticalFlowPyrLK(grays[k], grays[k + 1], pts_curr[ia], None, **lk_params)
+        if pn is None:
+            return 0.0
+        pb, st_b, _ = cv2.calcOpticalFlowPyrLK(grays[k + 1], grays[k], pn, None, **lk_params)
+        if pb is None:
+            return 0.0
+        fb = np.linalg.norm(pts_curr[ia] - pb, axis=2).reshape(-1)
+        nx, ny = pn[:, 0, 0], pn[:, 0, 1]
+        ok = (
+            (st_f.reshape(-1) == 1)
+            & (st_b.reshape(-1) == 1)
+            & (fb < 0.8)
+            & (nx >= 2)
+            & (nx < W - 2)
+            & (ny >= 2)
+            & (ny < H_sl - 2)
+        )
+        pts_curr[ia] = pn
+        alive[ia[~ok]] = False
+
+    ia = np.flatnonzero(alive)
+    if ia.size < 8:
+        return 0.0
+
+    p0 = pts0[ia].reshape(-1, 2)
+    p1 = pts_curr[ia].reshape(-1, 2)
+    u1_i = np.clip(np.round(p1[:, 0]).astype(int), 0, W - 1)
+    v1_i = np.clip(np.round(p1[:, 1]).astype(int), 0, H_sl - 1)
+    keep = (dyn_e_sl[v1_i, u1_i] == 0) & (ego_sl[v1_i, u1_i] == 0)
+    if int(np.count_nonzero(keep)) < 8:
+        return 0.0
+
+    dy = p1[keep, 1] - p0[keep, 1]
+    med_dy = float(np.median(dy))
+    mad = float(np.median(np.abs(dy - med_dy)))
+    # Only trust coherent far-field pitch shift (low MAD)
+    if mad > max(3.5, 0.004 * H_ref):
+        return 0.0
+    return float(np.clip(med_dy, -0.02 * H_ref, 0.02 * H_ref))
+
+
 def _solve_h_cam_lucas_kanade(
     video_path: Path,
     meta: VideoMetadata,
@@ -541,36 +1180,96 @@ def _solve_h_cam_lucas_kanade(
     ego_mask: np.ndarray,
     v_bonnet: int,
     cfg: PipelineConfig,
+    flow_asym_samples: list[tuple[float, float]] | None = None,
 ) -> tuple[float | None, int]:
-    """Solve physical camera height h_cam via chained frame-by-frame pyramidal LK tracking.
+    """Solve physical camera height h_cam via obstacle-free, OSD-guarded, pitch-compensated chained LK.
 
-    Chaining `t -> t+1 -> t+2 -> ... -> t+k` handles 60-180 px near-field motion at 50+ km/h
-    cleanly while enforcing per-step and cumulative forward-backward error < 1.0 px.
+    1. Ranks raw-steady speed windows by lowest 3-second raw speed change & straightness with
+       temporal NMS (`min_sep >= max(2.0, duration/8)` s) across the clip.
+    2. Adapts `dt_s in [0.35, 0.75] s` for slow clips (12-22 km/h) and uses exact PTS `actual_dt_s`.
+    3. Dilates `ego_mask` (bonnet + OSD) by `lk_win // 2 + 3` px (`ego_guard_mask`), erodes road mask
+       away from barrier toes, dilates ONLY `dynamic_traffic_mask`, and enforces `ego_guard_mask == 0`
+       at k=0, every intermediate step k=1..delta_frames, and final endpoint.
+    4. Estimates local near-field lane VP (`v_vp_win`) and far-field vertical pitch bounce (`dv_pitch`)
+       per burst to eliminate flyover-ramp and suspension-bounce bias.
     """
     vc = cfg.video_calibrator
     if not telemetry.steady_windows_s:
         return None, 0
 
-    wins = telemetry.steady_windows_s
-    if len(wins) > vc.lk_num_windows:
-        idxs = np.linspace(0, len(wins) - 1, vc.lk_num_windows, dtype=int)
-        selected_wins = [wins[i] for i in idxs]
-    else:
-        selected_wins = wins
+    wins = list(telemetry.steady_windows_s)
+    recs = telemetry.records
+    accel_ts_list: list[float] = []
+    accel_dv_list: list[float] = []
+    for idx_r, r_cur in enumerate(recs):
+        sp = r_cur.raw_speed_kmh if r_cur.raw_speed_kmh is not None else r_cur.speed_kmh
+        if sp is None:
+            continue
+        r_prev = recs[max(0, idx_r - 1)]
+        r_next = recs[min(len(recs) - 1, idx_r + 1)]
+        sp_p = r_prev.raw_speed_kmh if r_prev.raw_speed_kmh is not None else r_prev.speed_kmh
+        sp_n = r_next.raw_speed_kmh if r_next.raw_speed_kmh is not None else r_next.speed_kmh
+        dv3 = abs(float(sp_n) - float(sp_p)) if (sp_p is not None and sp_n is not None) else 4.0
+        accel_ts_list.append(r_cur.timestamp_s)
+        accel_dv_list.append(float(dv3))
 
-    delta_frames = max(4, int(round(vc.lk_dt_target_s * meta.fps)))
-    dt_s = delta_frames / meta.fps
-    unit_geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_deg, h_cam_m=1.0)
+    accel_ts = np.asarray(accel_ts_list, dtype=np.float64)
+    accel_dv = np.asarray(accel_dv_list, dtype=np.float64)
+    asym_ts = np.array([p[0] for p in flow_asym_samples], dtype=np.float64) if flow_asym_samples else np.empty(0)
+    asym_vs = np.array([p[1] for p in flow_asym_samples], dtype=np.float64) if flow_asym_samples else np.empty(0)
+
+    def _win_score(w: tuple[float, float, float]) -> tuple[float, float]:
+        mid_t = w[0] + 0.45
+        dv3_val = float(accel_dv[int(np.argmin(np.abs(accel_ts - w[0])))]) if accel_ts.size else 0.0
+        asym_val = float(asym_vs[int(np.argmin(np.abs(asym_ts - mid_t)))]) if asym_ts.size else 0.0
+        return (dv3_val, asym_val)
+
+    # Greedy temporal NMS across sorted constant-speed straight windows
+    scored_wins = sorted(wins, key=_win_score)
+    min_sep_s = max(2.0, meta.duration_s / 8.0)
+    selected_wins: list[tuple[float, float, float]] = []
+    for sep in (min_sep_s, 1.0, 0.0):
+        for w in scored_wins:
+            if len(selected_wins) >= vc.lk_num_windows:
+                break
+            if w in selected_wins:
+                continue
+            if all(abs(w[0] - sw[0]) >= sep for sw in selected_wins):
+                selected_wins.append(w)
+        if len(selected_wins) >= min(vc.lk_num_windows, len(scored_wins)):
+            break
+    selected_wins.sort(key=lambda w: w[0])
+
+    # Adaptive dt_s for slow hill/urban clips (12-22 km/h) so V*dt >= 2.2 m
+    med_v_mps = float(np.median([w[2] for w in selected_wins])) / 3.6
+    target_dt = float(np.clip(max(vc.lk_dt_target_s, 2.3 / max(med_v_mps, 1.0)), 0.35, 0.75))
+    delta_frames = max(4, int(round(target_dt * meta.fps)))
+    nom_dt_s = delta_frames / meta.fps
 
     H, W = meta.height, meta.width
+    lk_win = max(15, int(round(21 * (W / 2560.0))) | 1)
+    lk_params = dict(
+        winSize=(lk_win, lk_win),
+        maxLevel=4,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+    )
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+
+    # OSD & Bonnet Patch Guard: dilate ego_mask (including OSD text boxes!) by lk_win // 2 + 3 px
+    r_patch = lk_win // 2 + 3
+    ego_guard_mask = cv2.dilate(
+        (ego_mask > 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_patch + 1, 2 * r_patch + 1)),
+    )
+
     road_h = max(24.0, float(v_bonnet) - v_vp)
     v_top = int(np.clip(round(v_vp + vc.lk_road_top_frac * road_h), 0, H - 12))
-    v_bot = int(np.clip(round(v_vp + vc.lk_road_bottom_frac * road_h), v_top + 10, max(v_top + 12, v_bonnet - 4)))
+    v_bot = int(np.clip(round(v_vp + vc.lk_road_bottom_frac * road_h), v_top + 10, max(v_top + 12, v_bonnet - r_patch)))
     half_w = vc.lk_road_half_width_norm * W
 
     u_left = int(max(0, round(u_vp - half_w * 1.25)))
     u_right = int(min(W - 1, round(u_vp + half_w * 1.25)))
-    trap_mask = np.zeros((H, W), dtype=np.uint8)
+    base_trap_mask = np.zeros((H, W), dtype=np.uint8)
     top_hw = max(30.0, half_w * 0.55)
     bot_hw = max(60.0, half_w * 1.25)
     trap_pts = np.array(
@@ -582,41 +1281,93 @@ def _solve_h_cam_lucas_kanade(
         ],
         dtype=np.int32,
     )
-    cv2.fillPoly(trap_mask, [trap_pts], 255)
-    trap_mask[ego_mask > 0] = 0
+    cv2.fillPoly(base_trap_mask, [trap_pts], 255)
+    base_trap_mask[ego_guard_mask > 0] = 0
 
-    lk_win = max(15, int(round(21 * (W / 2560.0))) | 1)
-    lk_params = dict(
-        winSize=(lk_win, lk_win),
-        maxLevel=4,
-        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
-    )
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-
-    lk_times = [w[0] for w in selected_wins]
-    lk_bursts = dict(
-        read_frame_bursts_batch(video_path, lk_times, num_frames=delta_frames + 1, resize_wh=None, meta=meta)
-    )
-
-    h_estimates: list[float] = []
+    # Center burst inside each 1-second telemetry interval
+    win_specs: list[tuple[float, float]] = []
     for win_start, _, speed_kmh in selected_wins:
         v_mps = speed_kmh / 3.6
-        expected_dz = v_mps * dt_s
-        if expected_dz < 1.5:
+        if v_mps * nom_dt_s < 1.5:
+            continue
+        t_centered = min(max(0.0, win_start + 0.25), max(0.0, meta.duration_s - nom_dt_s - 0.15))
+        win_specs.append((t_centered, speed_kmh))
+
+    if not win_specs:
+        return None, 0
+
+    lk_times = [t for t, _ in win_specs]
+    lk_bursts_ts = {
+        t_s: (frames, ts_list)
+        for t_s, frames, ts_list in read_frame_bursts_with_ts(
+            video_path, lk_times, num_frames=delta_frames + 1, resize_wh=None, meta=meta
+        )
+    }
+
+    valid_burst_entries: list[tuple[float, float, list[np.ndarray], float]] = []
+    seg_input_frames: list[np.ndarray] = []
+    for t_c, speed_kmh in win_specs:
+        entry = lk_bursts_ts.get(t_c)
+        if entry is None:
+            continue
+        burst, ts_list = entry
+        if len(burst) >= delta_frames + 1:
+            if len(ts_list) >= delta_frames + 1:
+                pts_dt = ts_list[delta_frames] - ts_list[0]
+                actual_dt = pts_dt if (0.5 * nom_dt_s <= pts_dt <= 2.0 * nom_dt_s) else nom_dt_s
+            else:
+                actual_dt = nom_dt_s
+            valid_burst_entries.append((t_c, speed_kmh, burst[: delta_frames + 1], actual_dt))
+            seg_input_frames.append(burst[0])
+            seg_input_frames.append(burst[delta_frames])
+
+    if not valid_burst_entries:
+        return None, 0
+
+    seg_outputs = run_mapillary_segmentation_batch(seg_input_frames, cfg, batch_size=4)
+    dil_px = max(12, int(round(24.0 * (W / 2560.0))))
+    dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_px + 1, 2 * dil_px + 1))
+    erode_r = max(4, int(round(6.0 * (W / 2560.0))))
+    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1))
+
+    # Vertical ROI slice [y_clahe_top:y_clahe_bot, :] avoids running CLAHE & 5-level LK pyramids
+    # across the top ~60% sky of 65 full-2K frames!
+    y_clahe_top = max(0, int(v_vp - 0.10 * H))
+    y_clahe_bot = min(H, int(v_bonnet + max(12, round(0.015 * H))))
+    H_clahe = y_clahe_bot - y_clahe_top
+
+    h_estimates: list[float] = []
+    for b_idx, (_, speed_kmh, burst, actual_dt_s) in enumerate(valid_burst_entries):
+        v_mps = speed_kmh / 3.6
+        expected_dz = v_mps * actual_dt_s
+
+        seg_start = seg_outputs[2 * b_idx]
+        seg_end = seg_outputs[2 * b_idx + 1]
+
+        # Dilate ONLY dynamic_traffic_mask; erode road away from raised barrier toes; strictly enforce ego_guard_mask==0
+        dyn_start_dil = cv2.dilate((seg_start.dynamic_traffic_mask > 0).astype(np.uint8), dil_kernel)
+        dyn_end_dil = cv2.dilate((seg_end.dynamic_traffic_mask > 0).astype(np.uint8), dil_kernel)
+        road_start_er = cv2.erode((seg_start.road_surface_mask > 0).astype(np.uint8), erode_kernel)
+        road_end_er = cv2.erode((seg_end.road_surface_mask > 0).astype(np.uint8), erode_kernel)
+        road_start_ok = (road_start_er > 0) & (dyn_start_dil == 0) & (ego_guard_mask == 0)
+        road_end_ok = (road_end_er > 0) & (dyn_end_dil == 0) & (ego_guard_mask == 0)
+
+        trap_mask = np.where(road_start_ok, base_trap_mask, 0).astype(np.uint8)
+        if np.count_nonzero(trap_mask) < 400:
             continue
 
-        burst = lk_bursts.get(win_start, [])
-        if len(burst) < delta_frames + 1:
-            continue
-
-        # Convert and CLAHE-enhance only the road vertical band for speed + rich asphalt texture
-        grays = [clahe.apply(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)) for f in burst[: delta_frames + 1]]
-
-        pts_init = _seed_stratified_road_features(grays[0], trap_mask, v_top, v_bot, u_left, u_right)
+        grays = [clahe.apply(cv2.cvtColor(f[y_clahe_top:y_clahe_bot, :], cv2.COLOR_BGR2GRAY)) for f in burst]
+        pts_init = _seed_stratified_road_features(
+            grays[0],
+            trap_mask[y_clahe_top:y_clahe_bot, :],
+            v_top - y_clahe_top,
+            v_bot - y_clahe_top,
+            u_left,
+            u_right,
+        )
         if len(pts_init) < 8:
             continue
 
-        # Forward frame-by-frame chain: 0 -> 1 -> 2 -> ... -> delta_frames
         pts_curr = pts_init.copy()
         alive = np.ones(len(pts_init), dtype=bool)
         step_fb_thresh = 0.75 * max(0.75, W / 2560.0)
@@ -638,8 +1389,25 @@ def _solve_h_cam_lucas_kanade(
             fb_step = np.linalg.norm(p_prev - p_back, axis=2).reshape(-1)
             nx = p_next[:, 0, 0]
             ny = p_next[:, 0, 1]
-            in_frame = (nx >= 2) & (nx < W - 2) & (ny >= v_vp + 2) & (ny < v_bonnet)
-            ok_step = (st_f.reshape(-1) == 1) & (st_b.reshape(-1) == 1) & (fb_step < step_fb_thresh) & in_frame
+            ny_full = ny + float(y_clahe_top)
+            in_bounds_xy = (
+                (nx >= 2)
+                & (nx < W - 2)
+                & (ny >= 2)
+                & (ny < H_clahe - 2)
+                & (ny_full >= v_vp + 2)
+                & (ny_full < v_bonnet)
+            )
+            nx_i = np.clip(np.round(nx).astype(int), 0, W - 1)
+            ny_i = np.clip(np.round(ny_full).astype(int), 0, H - 1)
+            clear_of_ego = ego_guard_mask[ny_i, nx_i] == 0
+            ok_step = (
+                (st_f.reshape(-1) == 1)
+                & (st_b.reshape(-1) == 1)
+                & (fb_step < step_fb_thresh)
+                & in_bounds_xy
+                & clear_of_ego
+            )
 
             pts_curr[idx_alive] = p_next
             alive[idx_alive[~ok_step]] = False
@@ -648,7 +1416,6 @@ def _solve_h_cam_lucas_kanade(
         if idx_alive.size < 6:
             continue
 
-        # Full cumulative backward chain: delta_frames -> ... -> 1 -> 0 to guarantee < 1.0 px total drift!
         pts_bwd = pts_curr[idx_alive].copy()
         bwd_ok = np.ones(idx_alive.size, dtype=bool)
         for k in range(delta_frames - 1, -1, -1):
@@ -662,43 +1429,76 @@ def _solve_h_cam_lucas_kanade(
             pts_bwd[sub_idx] = pb
             bwd_ok[sub_idx[st_bk.reshape(-1) != 1]] = False
 
-        p0_all = pts_init[idx_alive].reshape(-1, 2)
-        p1_all = pts_curr[idx_alive].reshape(-1, 2)
+        p0_all = pts_init[idx_alive].reshape(-1, 2).copy()
+        p1_all = pts_curr[idx_alive].reshape(-1, 2).copy()
         pb_all = pts_bwd.reshape(-1, 2)
         cum_fb = np.linalg.norm(p0_all - pb_all, axis=1)
-        valid_fin = bwd_ok & (cum_fb < vc.lk_fb_error_max_px)
+        p0_all[:, 1] += float(y_clahe_top)
+        p1_all[:, 1] += float(y_clahe_top)
+
+        u1_i = np.clip(np.round(p1_all[:, 0]).astype(int), 0, W - 1)
+        v1_i = np.clip(np.round(p1_all[:, 1]).astype(int), 0, H - 1)
+        end_on_road = road_end_ok[v1_i, u1_i]
+        valid_fin = bwd_ok & (cum_fb < vc.lk_fb_error_max_px) & end_on_road
 
         p0 = p0_all[valid_fin]
         p1 = p1_all[valid_fin]
         if len(p0) < 5:
             continue
 
-        # Stationary road points approach camera -> v1 > v0 + 1.5 px (downward flow)
         approaching = (p1[:, 1] - p0[:, 1]) > 1.5
         p0 = p0[approaching]
         p1 = p1[approaching]
         if len(p0) < 5:
             continue
 
-        _, z_u0, ok0 = unit_geom.pixel_to_ground(p0[:, 0], p0[:, 1], is_undistorted=False)
-        _, z_u1, ok1 = unit_geom.pixel_to_ground(p1[:, 0], p1[:, 1], is_undistorted=False)
-        ok = ok0 & ok1 & (z_u0 > z_u1 + 0.15) & (z_u0 < 40.0) & (z_u1 > 0.8)
-        if not np.any(ok):
+        # Local near-field lane VP + inter-frame suspension pitch-bounce compensation
+        corr_burst = build_road_corridor_mask(seg_start.road_surface_mask, ego_guard_mask)
+        v_vp_win = _estimate_local_nearfield_vp(
+            [burst[0], burst[delta_frames]], K, ego_guard_mask, corr_burst, u_vp, v_vp, v_bonnet
+        )
+        dv_pitch = _estimate_horizon_pitch_shift(
+            grays,
+            v_vp_win,
+            ego_guard_mask,
+            dyn_start_dil,
+            dyn_end_dil,
+            lk_params,
+            y_offset=y_clahe_top,
+            full_H=H,
+        )
+
+        unit_geom_0 = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp_win, roll_deg=roll_deg, h_cam_m=1.0)
+        unit_geom_1 = PlanarRoadGeometry(
+            intrinsics=K, u_vp=u_vp, v_vp=v_vp_win + dv_pitch, roll_deg=roll_deg, h_cam_m=1.0
+        )
+
+        x_u0, z_u0, ok0 = unit_geom_0.pixel_to_ground(p0[:, 0], p0[:, 1], is_undistorted=False)
+        x_u1, z_u1, ok1 = unit_geom_1.pixel_to_ground(p1[:, 0], p1[:, 1], is_undistorted=False)
+        dz_u = z_u0 - z_u1
+        base_ok = ok0 & ok1 & (dz_u > 0.15) & (z_u0 < 40.0) & (z_u1 > 0.8)
+        if np.count_nonzero(base_ok) < 4:
             continue
 
-        dz_unit = z_u0[ok] - z_u1[ok]
-        h_cand = expected_dz / dz_unit
+        # Center lateral-drift filtering around the window median to tolerate gentle highway/bridge curves
+        lat_ratio = (x_u1[base_ok] - x_u0[base_ok]) / dz_u[base_ok]
+        med_lat = float(np.median(lat_ratio))
+        if abs(med_lat) > 0.45:
+            continue
+        lat_ok = np.abs(lat_ratio - med_lat) <= 0.28
+        if not np.any(lat_ok):
+            continue
+
+        h_cand = expected_dz / dz_u[base_ok][lat_ok]
         plausible = h_cand[(h_cand >= 0.70) & (h_cand <= 3.50)]
         h_estimates.extend(plausible.tolist())
 
     if len(h_estimates) < 6:
         return None, len(h_estimates)
 
-    # 1D RANSAC consensus rejecting moving vehicles cleanly
     vals = np.asarray(h_estimates, dtype=np.float64)
     best_inliers = np.zeros_like(vals, dtype=bool)
     tol_m = 0.15
-    # Subsample candidate centers if huge (> 400 points) for speed
     centers = vals if vals.size <= 400 else vals[np.linspace(0, vals.size - 1, 400, dtype=int)]
     for v_cand in centers:
         inl = np.abs(vals - v_cand) <= tol_m
@@ -722,32 +1522,63 @@ def _estimate_h_cam_from_unidepth(
     ego_mask: np.ndarray,
     v_bonnet: int,
     cfg: PipelineConfig,
-) -> float | None:
-    """Fallback camera height estimator using GPU-vectorized 3D gravity-aligned UniDepthV2."""
+    seg_first: MapillarySegOutput | None = None,
+) -> tuple[float | None, UniDepthOutput | None]:
+    """Obstacle-free camera height estimator using eroded Mapillary road_surface_mask + UniDepthV2.
+
+    Reuses `seg_first` (`seg_rep`) for `frames_bgr[0]` so only remaining sample frames run Mask2Former.
+    Filters out individual sample-frame spikes (> 2.15 m or < 1.15 m) before taking the median.
+    """
+    if not frames_bgr:
+        return None, None
     ud_list = run_unidepth_batch(frames_bgr, cfg, intrinsics_list=[K] * len(frames_bgr), batch_size=2)
+
+    if seg_first is not None and len(frames_bgr) > 1:
+        seg_rest = run_mapillary_segmentation_batch(frames_bgr[1:], cfg, batch_size=4)
+        seg_list = [seg_first] + seg_rest
+    elif seg_first is not None:
+        seg_list = [seg_first]
+    else:
+        seg_list = run_mapillary_segmentation_batch(frames_bgr, cfg, batch_size=4)
+
     H, W = K.height, K.width
-    road_h = max(20.0, float(v_bonnet) - v_vp)
-    v_top = int(np.clip(round(v_vp + 0.25 * road_h), 0, H - 5))
-    v_bot = int(np.clip(round(v_vp + 0.92 * road_h), v_top + 5, v_bonnet))
-    u1 = int(np.clip(round(u_vp - 0.18 * W), 0, W - 1))
-    u2 = int(np.clip(round(u_vp + 0.18 * W), u1 + 1, W))
+    er_r = max(4, int(round(8.0 * W / 2560.0)))
+    er_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * er_r + 1, 2 * er_r + 1))
+    u1 = int(np.clip(round(u_vp - 0.24 * W), 0, W - 1))
+    u2 = int(np.clip(round(u_vp + 0.24 * W), u1 + 1, W))
+    u_band = np.zeros((H, W), dtype=bool)
+    u_band[:, u1:u2] = True
 
-    corridor = np.zeros((H, W), dtype=np.uint8)
-    corridor[v_top:v_bot, u1:u2] = 1
-    corridor[ego_mask > 0] = 0
-
-    h_vals: list[float] = []
-    for ud in ud_list:
+    h_vals_clean: list[float] = []
+    h_vals_broad: list[float] = []
+    for idx_u, (ud, sg) in enumerate(zip(ud_list, seg_list)):
+        rd_er = cv2.erode((sg.road_surface_mask > 0).astype(np.uint8), er_kernel)
+        sem_mask = ((rd_er > 0) & (ego_mask == 0) & u_band).astype(np.uint8)
+        if int(np.count_nonzero(sem_mask)) < 250:
+            if idx_u > 0:
+                ud.release_gpu()
+            continue
+        sem_undist = undistort_mask(sem_mask, K)
         geom_ud = PlanarRoadGeometry(
             intrinsics=ud.intrinsics, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_deg, h_cam_m=1.0
         )
-        h_est, _, _ = extract_gravity_aligned_road_stats_gpu(ud.points_3d, corridor, geom_ud, near_z_range=(5.0, 18.0))
-        if h_est is not None and 0.70 <= h_est <= 3.50:
-            h_vals.append(h_est)
+        h_est, _, _, _ = extract_gravity_aligned_road_stats_gpu(
+            ud.points_3d, sem_undist, geom_ud, near_z_range=(10.0, 18.0), fallback_z_range=(5.0, 18.0)
+        )
+        if idx_u > 0:
+            ud.release_gpu()
+        if h_est is not None:
+            if 1.15 <= h_est <= 2.15:
+                h_vals_clean.append(h_est)
+            if 0.70 <= h_est <= 3.50:
+                h_vals_broad.append(h_est)
 
-    if not h_vals:
-        return None
-    return float(np.median(h_vals))
+    ud_first = ud_list[0] if ud_list else None
+    if h_vals_clean:
+        return float(np.median(h_vals_clean)), ud_first
+    if h_vals_broad:
+        return float(np.median(h_vals_broad)), ud_first
+    return None, ud_first
 
 
 # ---------------------------------------------------------------------------
@@ -770,7 +1601,15 @@ def finalize_video_gpu_stage(
     rep_frame_bgr = prep.rep_frame_bgr
     ego_full = prep.ego_flow_full.copy()
 
-    # Asphalt-bleed & parked-clip guard via 1-frame Mask2Former (already warm in ModelPool!)
+    # Unconditional 1-frame Mapillary segmentation (~60 ms from resident ModelPool):
+    # supplies semantic road_corridor_mask (for VP gating), lane_marking_mask (BEV check), and
+    # ego_vehicle_mask union.
+    # Striped-Bonnet Protection Safeguard (supports 25%-tall Himachal hoods & Delhi-Meerut striped hoods):
+    # Mask2Former mislabels blue/white striped hoods as Lane Marking + Road! In moving clips
+    # (valid_flow_pairs >= 6), ONLY allow road_surface_mask subtraction above y < 0.74*H or on pixels
+    # with actual downward road motion (mean_vy > 0.85 * w_scale), reserving full-frame subtraction for
+    # stationary clips (valid_flow_pairs < 6).
+    seg_rep = run_mapillary_segmentation_single(rep_frame_bgr, cfg)
     center_high_bleed = bool(
         np.any(
             ego_full[
@@ -780,25 +1619,32 @@ def finalize_video_gpu_stage(
             > 0
         )
     )
-    seg_rep = None
-    if float(np.mean(ego_full > 0)) > 0.08 or center_high_bleed or prep.valid_flow_pairs < 6:
-        seg_rep = run_mapillary_segmentation_single(rep_frame_bgr, cfg)
+    if prep.valid_flow_pairs < 6:
         ego_full = ((ego_full > 0) & (seg_rep.road_surface_mask == 0)).astype(np.uint8)
-        ego_full = ((ego_full > 0) | (seg_rep.ego_vehicle_mask > 0)).astype(np.uint8)
+    elif float(np.mean(ego_full > 0)) > 0.08 or center_high_bleed:
+        # Subtract semantic road pixels (e.g. 0000025 semi-transparent windshield reflection over asphalt),
+        # while strictly protecting verified high-gradient opaque striped/painted hood pixels (hood_opaque_full)
+        # up to y >= 0.75*H and bottom-2.5% painted corner slivers!
+        protected_hood = (prep.hood_opaque_full > 0).copy()
+        protected_hood[int(0.975 * meta.height) :, :] = True
+        erase_bleed = (seg_rep.road_surface_mask > 0) & (~protected_hood)
+        ego_full = ((ego_full > 0) & (~erase_bleed)).astype(np.uint8)
+    ego_full = ((ego_full > 0) | (seg_rep.ego_vehicle_mask > 0)).astype(np.uint8)
 
     # Contiguous bottom-anchored v_bonnet BEFORE adding bottom-left OSD strip
-    v_bonnet = _compute_contiguous_v_bonnet(ego_full)
+    v_bonnet = _compute_contiguous_v_bonnet(ego_full, osd_boxes_xyxy=telemetry.osd_boxes_xyxy)
 
     if telemetry.has_osd and telemetry.osd_boxes_xyxy:
         pad_x = int(round(cfg.osd.mask_pad_x_norm * meta.width))
         pad_y = int(round(cfg.osd.mask_pad_y_norm * meta.height))
         for x1, y1, x2, y2 in telemetry.osd_boxes_xyxy:
+            y2_pad = meta.height if (y2 + pad_y) >= int(0.98 * meta.height) else min(meta.height, y2 + pad_y)
             ego_full[
-                max(0, y1 - pad_y) : min(meta.height, y2 + pad_y),
+                max(0, y1 - pad_y) : y2_pad,
                 max(0, x1 - pad_x) : min(meta.width, x2 + pad_x),
             ] = 1
 
-    # Stage 3: True batched GeoCalib (B=8 via persistent ModelPool!) + RANSAC VP refinement
+    # Stage 3: True batched GeoCalib (B=8 FP32 via ModelPool keeps peak VRAM ~6.57 GB < WDDM spill cliff!)
     geo_results = run_geocalib_batch(prep.straight_frames, cfg, prior_hfov_deg=prior_hfov, batch_size=8)
     fx_med = float(np.median([g.intrinsics.fx for g in geo_results]))
     fy_med = float(np.median([g.intrinsics.fy for g in geo_results]))
@@ -822,26 +1668,54 @@ def finalize_video_gpu_stage(
     v_vp_geo = float(
         np.clip(v_vp_geo, cfg.geometry.v_vp_norm_min * meta.height, cfg.geometry.v_vp_norm_max * meta.height)
     )
-    u_vp, v_vp, vp_inliers = refine_vanishing_point_ransac(
-        prep.straight_frames, K, ego_full, u_vp_geo, v_vp_geo, v_bonnet, cfg
-    )
-    unidepth_samples = prep.straight_frames[:: max(1, len(prep.straight_frames) // 4)][:4]
+    road_clean_rep = ((seg_rep.road_surface_mask > 0) & (ego_full == 0)).astype(np.uint8)
+    road_corridor_mask = build_road_corridor_mask(road_clean_rep, ego_full)
+    v_road_apex = compute_road_apex_v(road_clean_rep)
 
-    # Stage 4: Chained Frame-by-Frame Lucas-Kanade physics solver + BEV IRC 3.50m check + UniDepthV2 fallback
+    u_vp, v_vp, vp_inliers = refine_vanishing_point_ransac(
+        prep.straight_frames,
+        K,
+        ego_full,
+        u_vp_geo,
+        v_vp_geo,
+        v_bonnet,
+        cfg,
+        road_corridor_mask=road_corridor_mask,
+        mode="video",
+        v_road_apex=v_road_apex,
+    )
+    # Place rep_frame_bgr first so UniDepth fallback output can be reused cleanly in Stage 5!
+    other_samples = [f for f in prep.straight_frames[:: max(1, len(prep.straight_frames) // 4)] if f is not rep_frame_bgr][:3]
+    unidepth_samples = [rep_frame_bgr] + other_samples
+
+    # Stage 4: Obstacle-Free Chained Frame-by-Frame Lucas-Kanade physics solver + BEV IRC + UniDepthV2 fallback
     flags: list[str] = []
     h_lk, lk_inliers = _solve_h_cam_lucas_kanade(
-        vpath, meta, telemetry, K, u_vp, v_vp, roll_med, ego_full, v_bonnet, cfg
+        vpath,
+        meta,
+        telemetry,
+        K,
+        u_vp,
+        v_vp,
+        roll_med,
+        ego_full,
+        v_bonnet,
+        cfg,
+        flow_asym_samples=prep.flow_asym_samples,
     )
 
     cal_method = "video_lk_physics"
     conf = 0.90 if lk_inliers >= 40 else 0.85
+    ud_rep_cached: UniDepthOutput | None = None
     if h_lk is not None and cfg.geometry.h_cam_min_m <= h_lk <= cfg.geometry.h_cam_max_m:
         h_cam_m = h_lk
     else:
         if h_lk is not None:
             flags.append(f"lk_out_of_bounds_{h_lk:.2f}m")
         flags.append("no_osd_or_lk_fallback")
-        h_ud = _estimate_h_cam_from_unidepth(unidepth_samples, K, u_vp, v_vp, roll_med, ego_full, v_bonnet, cfg)
+        h_ud, ud_rep_cached = _estimate_h_cam_from_unidepth(
+            unidepth_samples, K, u_vp, v_vp, roll_med, ego_full, v_bonnet, cfg, seg_first=seg_rep
+        )
         if h_ud is not None:
             h_cam_m = float(np.clip(h_ud, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
             cal_method = "video_unidepth_fallback"
@@ -853,20 +1727,60 @@ def finalize_video_gpu_stage(
 
     geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_med, h_cam_m=h_cam_m)
 
-    # Metric Bird's-Eye-View (IPM) IRC 3.50 m lane-width cross-check
-    lane_mask_opt = seg_rep.lane_marking_mask if seg_rep is not None else None
-    road_mask_opt = seg_rep.road_surface_mask if seg_rep is not None else None
+    # Multi-Cue Sanity Cross-Check (applies EVEN when video_lk_physics succeeds!)
+    # Trust direct LK across [1.32, 1.85] m unless BEV lane width shows an extreme high-confidence
+    # mismatch (< 2.90 m or > 4.65 m). Skip UniDepthV2 regularization whenever h_ud_chk > 2.05 m or
+    # < 1.15 m (mountain-cliff / wet-glass monocular scale outlier, e.g. 0000028 Ramban-Banihal!).
     lane_w_est, lane_w_conf = measure_bev_lane_width_m(
-        rep_frame_bgr, geom, ego_full, lane_marking_mask=lane_mask_opt, road_mask=road_mask_opt
+        rep_frame_bgr, geom, ego_full, lane_marking_mask=seg_rep.lane_marking_mask, road_mask=seg_rep.road_surface_mask
     )
-    if lane_w_est is not None and lane_w_conf >= 0.35 and cal_method != "video_lk_physics":
+    h_pre_check = h_cam_m
+    if cal_method == "video_lk_physics":
+        bev_anomaly = (
+            lane_w_est is not None
+            and lane_w_conf >= 0.45
+            and (lane_w_est > 4.65 or lane_w_est < 2.90)
+        )
+        cp_range_anomaly = (resolved_profile == "cp_f86c") and not (1.32 <= h_cam_m <= 1.85)
+        if bev_anomaly or cp_range_anomaly:
+            h_ud_chk, ud_rep_cached = _estimate_h_cam_from_unidepth(
+                unidepth_samples, K, u_vp, v_vp, roll_med, ego_full, v_bonnet, cfg, seg_first=seg_rep
+            )
+            h_bev: float | None = None
+            if lane_w_est is not None and lane_w_conf >= 0.40:
+                cand_bev = h_cam_m * (3.62 / lane_w_est)
+                if 1.18 <= cand_bev <= 2.12:
+                    h_bev = float(np.clip(cand_bev, 1.32, 2.02))
+            # Strictly reject cliff/tunnel/wet-glass monocular scale outliers outside [1.15, 2.05] m
+            h_ud_ok = (
+                float(h_ud_chk)
+                if (h_ud_chk is not None and 1.15 <= h_ud_chk <= 2.05)
+                else None
+            )
+            if h_ud_ok is not None and h_bev is not None and abs(h_bev - h_ud_ok) <= 0.42:
+                h_reg = 0.35 * h_bev + 0.35 * h_ud_ok + 0.30 * h_cam_m
+                if abs(h_reg - h_cam_m) >= 0.12:
+                    h_cam_m = float(np.clip(h_reg, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
+                    flags.append("lk_multicue_regularized")
+            elif h_ud_ok is not None and abs(h_cam_m - h_ud_ok) >= 0.25:
+                h_reg = 0.65 * h_ud_ok + 0.35 * h_cam_m
+                h_cam_m = float(np.clip(h_reg, 1.35, 1.95))
+                flags.append("lk_unidepth_regularized")
+            elif h_bev is not None and bev_anomaly:
+                h_cam_m = float(np.clip(0.65 * h_bev + 0.35 * h_cam_m, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
+                flags.append("lk_bev_regularized")
+    elif lane_w_est is not None and lane_w_conf >= 0.35:
         h_lane = h_cam_m * (cfg.geometry.irc_lane_width_m / lane_w_est)
         if cfg.geometry.h_cam_min_m <= h_lane <= cfg.geometry.h_cam_max_m:
             h_cam_m = float(np.clip(0.55 * h_cam_m + 0.45 * h_lane, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
-            geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_med, h_cam_m=h_cam_m)
             flags.append("irc_lane_width_fused")
 
-    # Stage 5: Non-Planar / Hilly Stretch Mode (GPU-vectorized gravity-aligned UniDepthV2)
+    if abs(h_cam_m - h_pre_check) > 1e-4:
+        geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_med, h_cam_m=h_cam_m)
+        if lane_w_est is not None:
+            lane_w_est = round(float(lane_w_est * (h_cam_m / max(h_pre_check, 1e-6))), 3)
+
+    # Stage 5: Non-Planar / Hilly Stretch Mode (reuses seg_rep + cached ud_rep; consistency safeguard!)
     is_hilly = (
         force_non_planar
         or (vp_v_std_norm > cfg.video_calibrator.non_planar_vp_std_norm)
@@ -875,31 +1789,58 @@ def finalize_video_gpu_stage(
     )
     unidepth_scale: float | None = None
     if is_hilly:
-        flags.append("non_planar_hilly")
-        cal_method = f"{cal_method}+unidepth_non_planar"
-        ud = run_unidepth_batch([rep_frame_bgr], cfg, intrinsics_list=[K], batch_size=1)[0]
-        if seg_rep is None:
-            seg_rep = run_mapillary_segmentation_single(rep_frame_bgr, cfg)
-        road_clean = ((seg_rep.road_surface_mask > 0) & (ego_full == 0)).astype(np.uint8)
+        ud = ud_rep_cached if ud_rep_cached is not None else run_unidepth_batch(
+            [rep_frame_bgr], cfg, intrinsics_list=[K], batch_size=1
+        )[0]
+        road_for_ud = undistort_mask(road_clean_rep, K)
         geom_ud = PlanarRoadGeometry(intrinsics=ud.intrinsics, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_med, h_cam_m=1.0)
-        h_ud_rep, dv_s, zg_s = extract_gravity_aligned_road_stats_gpu(ud.points_3d, road_clean, geom_ud)
-        if h_ud_rep is not None and h_ud_rep > 0.25 and dv_s.size >= 150:
-            fy_ratio = K.fy / max(ud.intrinsics.fy, 1.0)
-            unidepth_scale = float(np.clip((h_cam_m / h_ud_rep) * fy_ratio, 0.25, 2.00))
-            iso_polylines, _ = fit_horizon_anchored_iso_polylines(
-                dv_s,
-                zg_s,
-                geom,
-                cfg.geometry.distance_cutoffs_m,
-                n_bins=cfg.image_calibrator.ground_spline_bins,
-                num_points=cfg.geometry.polyline_num_points,
-                scale_factor=unidepth_scale,
+        h_ud_rep, dv_s, zg_s, zpu_s = extract_gravity_aligned_road_stats_gpu(
+            ud.points_3d, road_for_ud, geom_ud, near_z_range=(10.0, 18.0), fallback_z_range=(5.0, 18.0)
+        )
+        ud.release_gpu()
+        if h_ud_rep is not None and dv_s.size >= 150 and zpu_s.size == zg_s.size:
+            z_planar = h_cam_m * zpu_s
+            align_zone = (z_planar >= 9.0) & (z_planar <= 18.0) & (zg_s > 1.0)
+            align_fb = (z_planar >= 6.0) & (z_planar <= 18.0) & (zg_s > 1.0)
+            if np.count_nonzero(align_zone) >= 60:
+                unidepth_scale = float(np.clip(np.median(z_planar[align_zone] / zg_s[align_zone]), 0.25, 4.0))
+            elif np.count_nonzero(align_fb) >= 60:
+                unidepth_scale = float(np.clip(np.median(z_planar[align_fb] / zg_s[align_fb]), 0.25, 4.0))
+            else:
+                unidepth_scale = 1.0
+            z_aligned = unidepth_scale * zg_s
+            mid_zone = (z_planar >= 12.0) & (z_planar <= 28.0) & (z_aligned > 1.0)
+            curv_dev = (
+                float(np.median(np.abs(z_aligned[mid_zone] - z_planar[mid_zone]) / z_planar[mid_zone]))
+                if np.count_nonzero(mid_zone) >= 80
+                else 0.0
             )
+            if curv_dev >= 0.07 or force_non_planar:
+                flags.append("non_planar_hilly")
+                cal_method = f"{cal_method}+unidepth_non_planar"
+                # Near-field tangent blend: lock 4m..8m to local planar tangent while 14m..45m follows hill curvature
+                w_blend = np.clip((z_planar - 8.0) / 6.0, 0.0, 1.0)
+                z_target = (1.0 - w_blend) * z_planar + w_blend * z_aligned
+                iso_polylines, _ = fit_horizon_anchored_iso_polylines(
+                    dv_s,
+                    z_target,
+                    geom,
+                    cfg.geometry.distance_cutoffs_m,
+                    n_bins=cfg.image_calibrator.ground_spline_bins,
+                    num_points=cfg.geometry.polyline_num_points,
+                    scale_factor=1.0,
+                )
+            else:
+                iso_polylines = geom.all_iso_distance_polylines(
+                    cfg.geometry.distance_cutoffs_m, num_points=cfg.geometry.polyline_num_points
+                )
         else:
             iso_polylines = geom.all_iso_distance_polylines(
                 cfg.geometry.distance_cutoffs_m, num_points=cfg.geometry.polyline_num_points
             )
     else:
+        if ud_rep_cached is not None:
+            ud_rep_cached.release_gpu()
         iso_polylines = geom.all_iso_distance_polylines(
             cfg.geometry.distance_cutoffs_m, num_points=cfg.geometry.polyline_num_points
         )

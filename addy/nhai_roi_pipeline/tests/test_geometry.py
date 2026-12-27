@@ -11,6 +11,7 @@ import pytest
 from src.geometry import (
     CameraIntrinsics,
     PlanarRoadGeometry,
+    assert_nearfield_planar_consistency,
     assert_strict_iso_monotonicity,
     build_ignore_mask,
     decode_coco_rle,
@@ -236,3 +237,42 @@ def test_horizon_anchored_spline_and_strict_monotonicity() -> None:
     broken["45m"] = [[p[0], p[1] + 40.0] for p in iso_polys["10m"]]
     with pytest.raises(AssertionError, match="monotonicity violated"):
         assert_strict_iso_monotonicity(broken, hor_poly, W, H)
+
+
+def test_nearfield_planar_consistency_and_distorted_ignore_horizon() -> None:
+    """Near-field planar consistency must pass on aligned geometry and catch 1.7x upward compression."""
+    W, H = 2560, 1440
+    K = intrinsics_from_hfov(W, H, hfov_deg=106.0, k1=-0.08)
+    geom = PlanarRoadGeometry(intrinsics=K, u_vp=W * 0.5, v_vp=H * 0.69, roll_deg=1.5, h_cam_m=1.55)
+    cutoffs = [4, 5, 6, 8, 9, 10, 14, 15, 16, 18, 20, 22, 25, 28, 30, 35, 40, 45]
+    hor_poly = geom.horizon_polyline(num_points=48)
+    iso = geom.all_iso_distance_polylines(cutoffs, num_points=48)
+
+    roi_ok = {
+        "width": W,
+        "height": H,
+        "intrinsics": K.to_dict(),
+        "k1": K.k1,
+        "roll_deg": geom.roll_deg,
+        "vanishing_point": {"u": geom.u_vp, "v": geom.v_vp},
+        "horizon_polyline": hor_poly,
+        "h_cam_m": geom.h_cam_m,
+        "ego_vehicle_mask": {"rle": encode_coco_rle(np.zeros((H, W), dtype=np.uint8)), "polygons": []},
+        "iso_distance_polylines": iso,
+    }
+    assert_nearfield_planar_consistency(roi_ok, tol_rel=0.08)
+
+    # Verify build_ignore_mask uses distorted horizon_polyline at left border (u=0)
+    ign = build_ignore_mask(roi_ok, z_max_m=20.0, horizon_margin_norm=0.015)
+    top_left_v = ign["distant_band_polygon"][0][1]
+    expected_v_top = max(0.0, hor_poly[0][1] - 0.015 * H)
+    assert math.isclose(top_left_v, expected_v_top, abs_tol=1.5)
+
+    # Compress 9m/10m upward by 1.7x (old fy_ratio bug) -> MUST fail consistency assertion!
+    v_h = geom.v_vp
+    iso_compressed = dict(iso)
+    for k in ("9m", "10m"):
+        iso_compressed[k] = [[p[0], v_h + (p[1] - v_h) / 1.75] for p in iso[k]]
+    roi_bad = dict(roi_ok, iso_distance_polylines=iso_compressed)
+    with pytest.raises(AssertionError, match="Near-field planar consistency violated"):
+        assert_nearfield_planar_consistency(roi_bad, tol_rel=0.08)

@@ -18,7 +18,12 @@ import pytest
 import torch
 
 from src.config import PACKAGE_ROOT, load_config
-from src.geometry import assert_strict_iso_monotonicity, build_ignore_mask
+from src.geometry import (
+    assert_nearfield_planar_consistency,
+    assert_strict_iso_monotonicity,
+    build_ignore_mask,
+    decode_coco_rle,
+)
 from src.image_calibrator import calibrate_images_batch
 from src.roi_exporter import (
     compute_2k_1080p_consistency,
@@ -76,6 +81,7 @@ def _assert_valid_roi_dict(roi: dict[str, Any], expected_cutoffs: list[float]) -
     for key in ("10m", "15m", "20m", "25m", "35m", "45m"):
         assert len(iso[key]) >= 2, f"Empty polyline at {key}"
     assert_strict_iso_monotonicity(iso, roi["horizon_polyline"], roi["width"], roi["height"])
+    assert_nearfield_planar_consistency(roi, tol_rel=0.08)
 
     # Verify build_ignore_mask produces valid mask & polygons
     ign = build_ignore_mask(roi, z_max_m=20.0)
@@ -99,15 +105,18 @@ def test_e2e_dual_mode_pipeline_and_qa_report() -> None:
     all_entries: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
-    # 1. Pathway A: Video Mode across flat, elevated, mountain + 1080p fixture
+    # 1. Pathway A: Video Mode across all 4 stretches (Delhi-Vadodara, Delhi-Meerut, Badarpur, Ramban) + 1080p
     # ------------------------------------------------------------------
     clip_dvg = _pick_clip("41_Delhi_Vadodara", min_dur_s=18.0, max_dur_s=45.0)
+    clip_dme = _pick_clip("2_Package_III_Delhi_Meerut", min_dur_s=20.0, max_dur_s=70.0)
     clip_badarpur = _pick_clip("6_O_M_of_6L_of_Badarpur", min_dur_s=20.0, max_dur_s=120.0)
     clip_ramban = _pick_clip("98_Balance_works", min_dur_s=15.0, max_dur_s=45.0)
 
     selected_videos: list[tuple[str, Path]] = []
     if clip_dvg:
         selected_videos.append(("Delhi-Vadodara (2K, White Bonnet + Reflection)", clip_dvg))
+    if clip_dme:
+        selected_videos.append(("Delhi-Meerut Pkg-III (2K, Blue/White Bonnet)", clip_dme))
     if clip_badarpur:
         selected_videos.append(("Badarpur Elevated (2K)", clip_badarpur))
     if clip_ramban:
@@ -155,9 +164,63 @@ def test_e2e_dual_mode_pipeline_and_qa_report() -> None:
         roi_1080_v = vid_rois_by_path[fixture_1080_vid]
         assert (roi_1080_v["width"], roi_1080_v["height"]) == (1920, 1080)
 
+        # Both Badarpur (0000016) AND Ramban-Banihal (0000028) must calibrate cleanly via video_lk_physics
+        # with zero lk_out_of_bounds flags and realistic mountain/urban patrol-vehicle heights!
+        for clip_name, clip_path, h_lo, h_hi in (
+            ("Badarpur", clip_badarpur, 1.40, 1.78),
+            ("Ramban-Banihal", clip_ramban, 1.32, 1.78),
+        ):
+            if clip_path is not None and clip_path in vid_rois_by_path:
+                c_roi = vid_rois_by_path[clip_path]
+                assert c_roi["calibration_method"].startswith("video_lk_physics"), (
+                    f"Expected {clip_name} video_lk_physics, got {c_roi['calibration_method']} (flags={c_roi['flags']})"
+                )
+                assert not any(f.startswith("lk_out_of_bounds") for f in c_roi["flags"]), (
+                    f"{clip_name} had lk_out_of_bounds flags: {c_roi['flags']}"
+                )
+                assert h_lo <= c_roi["h_cam_m"] <= h_hi, (
+                    f"{clip_name} h_cam_m={c_roi['h_cam_m']} out of [{h_lo}, {h_hi}]"
+                )
+
+        # Delhi-Meerut Pkg-III (0000048 — blue/white striped pickup RPV): striped bonnet masked & tall cab height bounded
+        if clip_dme is not None and clip_dme in vid_rois_by_path:
+            dme_roi = vid_rois_by_path[clip_dme]
+            assert dme_roi["v_bonnet_norm"] <= 0.94, (
+                f"Delhi-Meerut striped bonnet not masked: v_bonnet_norm={dme_roi['v_bonnet_norm']}"
+            )
+            assert 1.45 <= dme_roi["h_cam_m"] <= 1.96, (
+                f"Delhi-Meerut h_cam_m={dme_roi['h_cam_m']} out of [1.45, 1.96]"
+            )
+            dme_mask = decode_coco_rle(dme_roi["ego_vehicle_mask"]["rle"])
+            H_d, W_d = dme_mask.shape
+            arch_cov = float(dme_mask[int(0.925 * H_d) : int(0.945 * H_d), int(0.25 * W_d) : int(0.85 * W_d)].mean())
+            above_cov = float(dme_mask[: int(0.895 * H_d), :].mean())
+            assert arch_cov >= 0.78, f"0000048 striped bonnet arch under-masked: arch_cov={arch_cov:.4f} < 0.78"
+            assert above_cov == 0.0, f"0000048 road bleed above hood: above_cov={above_cov:.6f} != 0.0"
+
+        # Pixel-level road-bleed guards on 0000025 (2K & 1080p) and 0000028 (Ramban-Banihal)
+        for tag_25, roi_25 in (("0000025_2K", ref_2k_roi), ("0000025_1080p", roi_1080_v)):
+            m25 = decode_coco_rle(roi_25["ego_vehicle_mask"]["rle"])
+            H_25, W_25 = m25.shape
+            lane_bleed = float(m25[int(0.78 * H_25) : int(0.922 * H_25), int(0.00 * W_25) : int(0.55 * W_25)].mean())
+            assert lane_bleed < 0.005, (
+                f"{tag_25} windshield reflection / left-margin bleed onto driving lane: {lane_bleed:.5f} >= 0.005"
+            )
+
+        if clip_ramban is not None and clip_ramban in vid_rois_by_path:
+            m28 = decode_coco_rle(vid_rois_by_path[clip_ramban]["ego_vehicle_mask"]["rle"])
+            H_28, W_28 = m28.shape
+            rain_bleed = float(m28[int(0.85 * H_28) : int(0.935 * H_28), int(0.80 * W_28) : int(0.98 * W_28)].mean())
+            assert rain_bleed < 0.015, (
+                f"0000028 bottom-right raindrop bleed onto asphalt: {rain_bleed:.5f} >= 0.015"
+            )
+
         vid_cons = compute_2k_1080p_consistency(ref_2k_roi, roi_1080_v, name=f"Video: {ref_2k_video.stem}")
         consistency_rows.append(vid_cons)
         assert vid_cons["dvp"] <= 0.04, f"Video 2K vs 1080p horizon drift too high: {vid_cons}"
+        assert vid_cons["dh"] <= 0.12, f"Video 2K vs 1080p h_cam drift > 0.12 m: {vid_cons}"
+        assert 1.40 <= ref_2k_roi["h_cam_m"] <= 1.78, f"0000025 2K h_cam out of [1.40, 1.78]: {ref_2k_roi['h_cam_m']}"
+        assert 1.40 <= roi_1080_v["h_cam_m"] <= 1.78, f"0000025 1080p h_cam out of [1.40, 1.78]: {roi_1080_v['h_cam_m']}"
 
         # ------------------------------------------------------------------
         # 2. Pathway B: Single-Image Mode across 2K, 1080p, 4K, 720p, 1366x768 + 1080p fixture
@@ -207,6 +270,19 @@ def test_e2e_dual_mode_pipeline_and_qa_report() -> None:
         if g0100_roi is not None:
             assert g0100_roi["camera_profile"] == "unknown"
             assert (g0100_roi["width"], g0100_roi["height"]) == (3840, 2160)
+
+        g0005_roi = img_roi_by_stem.get("g0005_vlcsnap-2026-07-02-16h04m36s664")
+        if g0005_roi is not None:
+            assert g0005_roi["vanishing_point"]["v_norm"] >= 0.740, (
+                f"g0005 v_vp_norm regression: {g0005_roi['vanishing_point']['v_norm']}"
+            )
+            assert g0005_roi["h_cam_m"] <= 1.98, f"g0005 h_cam_m regression: {g0005_roi['h_cam_m']}"
+
+        g0010_roi = img_roi_by_stem.get("g0010_0000038_EV20260407_151357_F_frame_307")
+        if g0010_roi is not None:
+            assert g0010_roi["vanishing_point"]["v_norm"] <= 0.695, (
+                f"g0010 horizon dropped below oncoming traffic: v_vp_norm={g0010_roi['vanishing_point']['v_norm']}"
+            )
 
         img_cons = compute_2k_1080p_consistency(
             img_roi_by_stem[img_2k_src.stem],

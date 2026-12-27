@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -348,17 +349,17 @@ def read_frame_burst(
     return frames
 
 
-def read_frame_bursts_batch(
+def read_frame_bursts_with_ts(
     video_path: Path | str,
     start_times_s: list[float],
     num_frames: int = 2,
     resize_wh: tuple[int, int] | None = None,
     meta: VideoMetadata | None = None,
-) -> list[tuple[float, list[np.ndarray]]]:
-    """Read `num_frames` consecutive frames at each timestamp using a SINGLE open PyAV container.
+) -> list[tuple[float, list[np.ndarray], list[float]]]:
+    """Read `num_frames` consecutive frames AND exact per-frame PTS timestamps (`frame.pts * time_base`).
 
-    Avoids per-timestamp FFmpeg/CUVID subprocess startup overhead (~1.2s per call), giving a
-    10x-20x speedup when sampling 40-80 optical-flow pairs or 30 straight frames from a clip.
+    Uses a SINGLE open PyAV container to avoid per-timestamp FFmpeg subprocess overhead while
+    providing exact VFR-safe inter-frame durations (`actual_dt_s = ts[-1] - ts[0]`) for LK physics.
     """
     if not start_times_s:
         return []
@@ -369,30 +370,48 @@ def read_frame_bursts_batch(
     try:
         import av
 
-        results: list[tuple[float, list[np.ndarray]]] = []
+        results: list[tuple[float, list[np.ndarray], list[float]]] = []
         with av.open(str(path)) as container:
             stream = container.streams.video[0]
             try:
                 stream.codec_context.thread_type = "AUTO"
+                stream.codec_context.thread_count = min(8, os.cpu_count() or 4)
             except Exception:
                 pass
             time_base = float(stream.time_base) if stream.time_base else (1.0 / meta.fps)
+            half_frame_s = 0.5 / max(meta.fps, 1.0)
+            decode_iter: Any = None
+            last_decoded_time_s: float | None = None
 
             for raw_t in sorted(start_times_s):
                 target_s = max(0.0, min(float(raw_t), max(0.0, meta.duration_s - 0.1)))
-                target_pts = int(round(target_s / time_base))
-                try:
-                    container.seek(target_pts, stream=stream, backward=True, any_frame=False)
-                except Exception:
-                    container.seek(0)
+                # CP-F86C HEVC keyframes occur every 0.50 s (12-13 frames): continue forward WITHOUT
+                # re-seeking ONLY when target_s lies within the same <= 0.45 s GOP!
+                can_continue_forward = (
+                    decode_iter is not None
+                    and last_decoded_time_s is not None
+                    and (target_s >= last_decoded_time_s + half_frame_s)
+                    and ((target_s - last_decoded_time_s) <= 0.45)
+                )
+                if not can_continue_forward:
+                    target_pts = int(round(target_s / time_base))
+                    try:
+                        container.seek(target_pts, stream=stream, backward=True, any_frame=False)
+                    except Exception:
+                        container.seek(0)
+                    decode_iter = container.decode(stream)
+                    last_decoded_time_s = None
 
                 burst: list[np.ndarray] = []
-                # Decode forward from nearest keyframe until target_s, then collect `num_frames`
+                ts_burst: list[float] = []
                 max_skip = int(meta.fps * 6.0) + 30
                 skipped = 0
-                for frame in container.decode(stream):
-                    ft = float(frame.pts * time_base) if frame.pts is not None else target_s
-                    if ft + (0.5 / meta.fps) < target_s and skipped < max_skip:
+                for frame in decode_iter:
+                    has_pts = frame.pts is not None
+                    ft = float(frame.pts * time_base) if has_pts else (target_s + len(burst) / meta.fps)
+                    if has_pts:
+                        last_decoded_time_s = ft
+                    if has_pts and ft + half_frame_s < target_s and skipped < max_skip:
                         skipped += 1
                         continue
                     if resize_wh:
@@ -400,22 +419,140 @@ def read_frame_bursts_batch(
                     else:
                         arr = frame.to_ndarray(format="bgr24")
                     burst.append(arr)
+                    ts_burst.append(ft)
                     if len(burst) >= num_frames:
                         break
                 if burst:
-                    results.append((raw_t, burst))
+                    results.append((raw_t, burst, ts_burst))
+                else:
+                    decode_iter = None
+                    last_decoded_time_s = None
         if results:
             return results
     except Exception as exc:
         logger.warning("PyAV batch burst read failed (%s); falling back to per-timestamp FFmpeg.", exc)
 
-    # Fallback: per-timestamp NVDEC FFmpeg burst
-    fallback_out: list[tuple[float, list[np.ndarray]]] = []
+    fallback_out: list[tuple[float, list[np.ndarray], list[float]]] = []
     for t_s in start_times_s:
         b = read_frame_burst(path, t_s, num_frames=num_frames, resize_wh=resize_wh, meta=meta)
         if b:
-            fallback_out.append((t_s, b))
+            ts_b = [float(t_s) + k / meta.fps for k in range(len(b))]
+            fallback_out.append((t_s, b, ts_b))
     return fallback_out
+
+
+def read_frame_bursts_batch(
+    video_path: Path | str,
+    start_times_s: list[float],
+    num_frames: int = 2,
+    resize_wh: tuple[int, int] | None = None,
+    meta: VideoMetadata | None = None,
+) -> list[tuple[float, list[np.ndarray]]]:
+    """Read `num_frames` consecutive frames at each timestamp using a SINGLE open PyAV container."""
+    return [
+        (t_s, burst)
+        for t_s, burst, _ in read_frame_bursts_with_ts(
+            video_path, start_times_s, num_frames=num_frames, resize_wh=resize_wh, meta=meta
+        )
+    ]
+
+
+def read_flow_pairs_with_full_first(
+    video_path: Path | str,
+    start_times_s: list[float],
+    work_wh: tuple[int, int],
+    meta: VideoMetadata | None = None,
+) -> list[tuple[float, np.ndarray, np.ndarray, np.ndarray]]:
+    """Single-pass PyAV reader returning `(t_s, full_bgr0, work_bgr0, work_gray1)` per timestamp.
+
+    Eliminates the redundant 2nd full-clip 2K HEVC decode pass for `straight_frames` (which is a
+    subset of `start_times_s`) and decodes frame 1's luma plane directly to `gray8` at `work_wh`!
+    """
+    if not start_times_s:
+        return []
+    path = Path(video_path)
+    meta = meta or probe_video(path)
+    work_w, work_h = work_wh
+
+    try:
+        import av
+
+        results: list[tuple[float, np.ndarray, np.ndarray, np.ndarray]] = []
+        with av.open(str(path)) as container:
+            stream = container.streams.video[0]
+            try:
+                stream.codec_context.thread_type = "AUTO"
+                stream.codec_context.thread_count = min(8, os.cpu_count() or 4)
+            except Exception:
+                pass
+            time_base = float(stream.time_base) if stream.time_base else (1.0 / meta.fps)
+            half_frame_s = 0.5 / max(meta.fps, 1.0)
+            decode_iter: Any = None
+            last_decoded_time_s: float | None = None
+
+            for raw_t in sorted(start_times_s):
+                target_s = max(0.0, min(float(raw_t), max(0.0, meta.duration_s - 0.1)))
+                can_continue_forward = (
+                    decode_iter is not None
+                    and last_decoded_time_s is not None
+                    and (target_s >= last_decoded_time_s + half_frame_s)
+                    and ((target_s - last_decoded_time_s) <= 0.45)
+                )
+                if not can_continue_forward:
+                    target_pts = int(round(target_s / time_base))
+                    try:
+                        container.seek(target_pts, stream=stream, backward=True, any_frame=False)
+                    except Exception:
+                        container.seek(0)
+                    decode_iter = container.decode(stream)
+                    last_decoded_time_s = None
+
+                full_bgr0: np.ndarray | None = None
+                work_bgr0: np.ndarray | None = None
+                work_g1: np.ndarray | None = None
+                max_skip = int(meta.fps * 6.0) + 30
+                skipped = 0
+                got = 0
+                for frame in decode_iter:
+                    has_pts = frame.pts is not None
+                    ft = float(frame.pts * time_base) if has_pts else (target_s + got / meta.fps)
+                    if has_pts:
+                        last_decoded_time_s = ft
+                    if got == 0 and has_pts and ft + half_frame_s < target_s and skipped < max_skip:
+                        skipped += 1
+                        continue
+                    if got == 0:
+                        full_bgr0 = frame.to_ndarray(format="bgr24")
+                        if (work_w, work_h) == (meta.width, meta.height):
+                            work_bgr0 = full_bgr0
+                        else:
+                            work_bgr0 = frame.reformat(width=work_w, height=work_h, format="bgr24").to_ndarray()
+                        got = 1
+                    else:
+                        work_g1 = frame.reformat(width=work_w, height=work_h, format="gray8").to_ndarray()
+                        got = 2
+                        break
+                if got == 2 and full_bgr0 is not None and work_bgr0 is not None and work_g1 is not None:
+                    results.append((raw_t, full_bgr0, work_bgr0, work_g1))
+                else:
+                    decode_iter = None
+                    last_decoded_time_s = None
+        if results:
+            return results
+    except Exception as exc:
+        logger.warning("PyAV single-pass flow+full read failed (%s); falling back.", exc)
+
+    out_fb: list[tuple[float, np.ndarray, np.ndarray, np.ndarray]] = []
+    for t_s, burst in read_frame_bursts_batch(path, start_times_s, num_frames=2, resize_wh=None, meta=meta):
+        if len(burst) >= 2:
+            fb0 = burst[0]
+            wb0 = cv2.resize(fb0, (work_w, work_h), interpolation=cv2.INTER_AREA) if (work_w, work_h) != (meta.width, meta.height) else fb0
+            wg1 = cv2.cvtColor(
+                cv2.resize(burst[1], (work_w, work_h), interpolation=cv2.INTER_AREA) if (work_w, work_h) != (meta.width, meta.height) else burst[1],
+                cv2.COLOR_BGR2GRAY,
+            )
+            out_fb.append((t_s, fb0, wb0, wg1))
+    return out_fb
 
 
 def create_downscaled_video_fixture(

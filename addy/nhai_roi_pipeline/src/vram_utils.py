@@ -39,7 +39,7 @@ def get_device(preferred: str = "cuda") -> torch.device:
     return torch.device("cpu")
 
 
-def trim_cuda_cache_if_high(threshold_mb: float = 6400.0) -> None:
+def trim_cuda_cache_if_high(threshold_mb: float = 5800.0) -> None:
     """Release fragmented allocator blocks if reserved VRAM approaches WDDM spill ceiling."""
     if not torch.cuda.is_available():
         return

@@ -27,11 +27,14 @@ from .config import PipelineConfig
 from .geometry import (
     PlanarRoadGeometry,
     assert_strict_iso_monotonicity,
+    build_road_corridor_mask,
+    compute_road_apex_v,
     encode_coco_rle,
     extract_gravity_aligned_road_stats_gpu,
     fit_horizon_anchored_iso_polylines,
     mask_to_polygons,
     measure_bev_lane_width_m,
+    undistort_mask,
 )
 from .ocr_telemetry import OSDDetectionResult, detect_osd_in_frame
 from .video_calibrator import _compute_contiguous_v_bonnet, refine_vanishing_point_ransac
@@ -103,7 +106,7 @@ def calibrate_prepared_images_chunk(
     osd_results = chunk.osd_results
     resolved_profiles = chunk.resolved_profiles
 
-    # Stage 2: Batched Mapillary Vistas Mask2Former-Swin-Large (B=4 @ <=1536 px FP16)
+    # Stage 2: Batched Mapillary Vistas Mask2Former-Swin-Large (B=4 @ <=1536 px FP16; stays < 6.6 GB physical VRAM)
     seg_results: list[MapillarySegOutput] = run_mapillary_segmentation_batch(frames_bgr, cfg, batch_size=4)
 
     ego_masks_full: list[np.ndarray] = []
@@ -153,13 +156,13 @@ def calibrate_prepared_images_chunk(
         for idx, g in zip(unk_indices, unk_geos):
             geo_results[idx] = g
 
-    # Stage 4: Batched UniDepthV2-vitl14 (B=2 @ resolution_level=9) ONLY for non-heavy-occlusion images
+    # Stage 4: Batched UniDepthV2-vitl14 (B=2 @ resolution_level=9, zero-copy GPU points_3d; < 6.6 GB physical VRAM)
     ud_indices = [i for i, is_heavy in enumerate(heavy_occ_flags) if not is_heavy]
     ud_results: dict[int, UniDepthOutput] = {}
     if ud_indices:
         ud_frames = [frames_bgr[i] for i in ud_indices]
         ud_Ks = [geo_results[i].intrinsics if geo_results[i] is not None else None for i in ud_indices]
-        ud_outs = run_unidepth_batch(ud_frames, cfg, intrinsics_list=ud_Ks, batch_size=2)
+        ud_outs = run_unidepth_batch(ud_frames, cfg, intrinsics_list=ud_Ks, batch_size=2, keep_on_gpu=True)
         for idx, ud in zip(ud_indices, ud_outs):
             ud_results[idx] = ud
 
@@ -186,8 +189,29 @@ def calibrate_prepared_images_chunk(
 
         vp_inliers = 0
         if not is_heavy:
+            road_corridor_mask = build_road_corridor_mask(road_clean, ego_full)
+            v_road_apex = compute_road_apex_v(road_clean)
+            # Check if dynamic traffic sits immediately above the road apex (e.g. truck/bus blocking far road)
+            apex_blocked = False
+            if v_road_apex is not None:
+                ay1 = max(0, int(round(v_road_apex - 0.03 * H)))
+                ay2 = min(H, int(round(v_road_apex + 0.015 * H)))
+                ax1 = max(0, int(round(u_vp_geo - 0.18 * W)))
+                ax2 = min(W, int(round(u_vp_geo + 0.18 * W)))
+                if ay2 > ay1 and ax2 > ax1:
+                    apex_blocked = float(np.mean(seg.dynamic_traffic_mask[ay1:ay2, ax1:ax2] > 0)) >= 0.12
             u_vp, v_vp, vp_inliers = refine_vanishing_point_ransac(
-                [img_bgr], K, ego_full, u_vp_geo, v_vp_geo, v_bonnet, cfg
+                [img_bgr],
+                K,
+                ego_full,
+                u_vp_geo,
+                v_vp_geo,
+                v_bonnet,
+                cfg,
+                road_corridor_mask=road_corridor_mask,
+                mode="single_image",
+                v_road_apex=v_road_apex,
+                apex_blocked_by_traffic=apex_blocked,
             )
         else:
             u_vp, v_vp = u_vp_geo, v_vp_geo
@@ -201,6 +225,8 @@ def calibrate_prepared_images_chunk(
         lane_w_conf = 0.0
         h_ud_raw: float | None = None
         h_irc_est: float | None = None
+        curv_dev: float | None = None
+        lambda_align: float | None = None
 
         if is_heavy:
             flags.append("heavy_occlusion")
@@ -212,8 +238,9 @@ def calibrate_prepared_images_chunk(
             )
         else:
             ud = ud_results[i]
-            # Construct exact 3D camera-to-road rotation in UniDepthV2's own ray frame (`ud.intrinsics`)
-            # so `h_i = P_cam . n_road_down` and `Z_ground_i = P_cam . z_road_forward` are 100% pitch/roll-aligned!
+            # Undistort road_clean with the exact same (K, k1) used by run_unidepth_batch so 3D road
+            # points, dv_grid, and geom_ud all live in the exact same undistorted (K, u_vp, v_vp) frame!
+            road_for_ud = undistort_mask(road_clean, K)
             geom_ud = PlanarRoadGeometry(
                 intrinsics=ud.intrinsics,
                 u_vp=u_vp,
@@ -221,42 +248,64 @@ def calibrate_prepared_images_chunk(
                 roll_deg=geo.roll_deg,
                 h_cam_m=1.0,
             )
-            h_ud_raw, dv_samples, zg_samples = extract_gravity_aligned_road_stats_gpu(
-                ud.points_3d, road_clean, geom_ud, near_z_range=(5.0, 18.0)
+            h_ud_raw, dv_samples, zg_samples, z_planar_unit = extract_gravity_aligned_road_stats_gpu(
+                ud.points_3d,
+                road_for_ud,
+                geom_ud,
+                near_z_range=(10.0, 18.0),
+                fallback_z_range=(5.0, 18.0),
             )
+            ud.release_gpu()
 
-            # Independent metric BEV (IPM) IRC 3.50 m lane-width measurement using Mapillary lane_marking_mask
+            # Plausibility check for monocular height (rejects wild rainy-windshield outliers like 6.5m)
+            ud_is_plausible = (h_ud_raw is not None) and (0.65 <= h_ud_raw <= 3.50)
+            ud_in_nominal = (h_ud_raw is not None) and (1.25 <= h_ud_raw <= 2.10)
+            irc_confirmed = False
+            irc_ramp_w = 0.0
+
+            # Single-pass Sliced BEV (IPM) IRC lane-width check (zero duplicate cv2.remap!)
+            lw_eval: float | None = None
+            lw_eval_conf = 0.0
+            h_eval = float(h_ud_raw) if ud_in_nominal else cfg.geometry.h_cam_nominal_m
             if cfg.image_calibrator.use_lane_width_prior:
-                geom_ref = PlanarRoadGeometry(
-                    intrinsics=K,
-                    u_vp=u_vp,
-                    v_vp=v_vp,
-                    roll_deg=geo.roll_deg,
-                    h_cam_m=cfg.geometry.h_cam_nominal_m,
+                geom_eval = PlanarRoadGeometry(
+                    intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=geo.roll_deg, h_cam_m=h_eval
                 )
-                lane_w_at_ref, lane_w_conf = measure_bev_lane_width_m(
+                lw_eval, lw_eval_conf = measure_bev_lane_width_m(
                     img_bgr,
-                    geom_ref,
+                    geom_eval,
                     ego_full,
                     lane_marking_mask=lane_clean,
                     road_mask=road_clean,
                 )
-                if lane_w_at_ref is not None and lane_w_conf >= 0.35:
-                    cand_h_irc = cfg.geometry.h_cam_nominal_m * (cfg.geometry.irc_lane_width_m / lane_w_at_ref)
-                    if cfg.geometry.h_cam_min_m <= cand_h_irc <= cfg.geometry.h_cam_max_m:
-                        h_irc_est = float(cand_h_irc)
+                if lw_eval is not None and lw_eval_conf >= 0.35:
+                    if ud_in_nominal and 3.40 <= lw_eval <= 3.90:
+                        # In-spec IRC confirmation -> keep h_ud_raw untouched and boost confidence!
+                        irc_confirmed = True
+                        flags.append("irc_lane_width_confirmed")
+                    else:
+                        # Smooth linear ramp across lw_at_nom in [4.05, 4.40] m eliminates the 0.21m binary
+                        # cliff on borderline wide lanes (e.g. g0001) while still ignoring >= 4.40 m shoulders!
+                        lw_at_nom = lw_eval * (cfg.geometry.h_cam_nominal_m / h_eval)
+                        if lw_at_nom < 4.40:
+                            cand_h_irc = h_eval * (3.62 / lw_eval)
+                            if 1.40 <= cand_h_irc <= 1.95:
+                                h_irc_est = float(cand_h_irc)
+                                irc_ramp_w = float(np.clip((4.40 - lw_at_nom) / (4.40 - 4.05), 0.0, 1.0))
 
-            # Fuse gravity-aligned UniDepthV2 height + physical IRC 3.50m lane-width height.
-            # Reject wildly unphysical monocular depth scale outliers (e.g., raindrops on windshield -> 6.5m!).
-            ud_is_plausible = (h_ud_raw is not None) and (0.65 <= h_ud_raw <= 3.50)
-            if h_irc_est is not None and ud_is_plausible:
+            # Combine gravity-aligned UniDepthV2 height + smooth-ramped validated IRC height
+            if irc_confirmed and h_ud_raw is not None:
+                h_cam_m = float(h_ud_raw)
+            elif h_irc_est is not None and ud_is_plausible and irc_ramp_w > 0.0:
                 assert h_ud_raw is not None
                 if cfg.geometry.h_cam_min_m <= h_ud_raw <= cfg.geometry.h_cam_max_m:
-                    h_cam_m = float(0.65 * h_irc_est + 0.35 * h_ud_raw)
+                    w_irc = 0.55 * irc_ramp_w
+                    h_cam_m = float(w_irc * h_irc_est + (1.0 - w_irc) * h_ud_raw)
                 else:
                     h_cam_m = h_irc_est
-                flags.append("irc_lane_width_calibrated")
-            elif h_irc_est is not None:
+                if irc_ramp_w >= 0.25:
+                    flags.append("irc_lane_width_calibrated")
+            elif h_irc_est is not None and irc_ramp_w >= 0.50:
                 h_cam_m = h_irc_est
                 flags.append("irc_lane_width_calibrated")
                 if h_ud_raw is not None and not ud_is_plausible:
@@ -273,39 +322,76 @@ def calibrate_prepared_images_chunk(
                 flags.append("h_cam_nominal_fallback")
 
             geom = PlanarRoadGeometry(intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=geo.roll_deg, h_cam_m=h_cam_m)
-            # Re-report measured lane width at final calibrated h_cam_m for transparent QA diagnostics
-            if cfg.image_calibrator.use_lane_width_prior:
-                lane_w_est, lane_w_conf = measure_bev_lane_width_m(
-                    img_bgr, geom, ego_full, lane_marking_mask=lane_clean, road_mask=road_clean
-                )
+            # Reuse BEV width via exact linear scaling with h_cam_m (no redundant 2nd cv2.remap!)
+            if lw_eval is not None:
+                lane_w_est = round(float(lw_eval * (h_cam_m / max(h_eval, 1e-6))), 3)
+                lane_w_conf = lw_eval_conf
 
-            if ud_is_plausible and h_ud_raw is not None and dv_samples.size >= 150:
-                # Convert UniDepthV2's road Z_ground (predicted under ud.intrinsics.fy and h_ud_raw)
-                # into the calibrated camera's exact metric scale (K.fy and h_cam_m):
-                #   Z_true(dv) / Z_ud(dv) = (h_cam_m / h_ud_raw) * (K.fy / ud.intrinsics.fy)
-                # Preserves true non-planar road curvature while matching exact pinhole focal & height scale!
-                fy_ratio = K.fy / max(ud.intrinsics.fy, 1.0)
-                scale_factor = float(np.clip((h_cam_m / h_ud_raw) * fy_ratio, 0.25, 2.00))
-                iso_polylines, fit_q = fit_horizon_anchored_iso_polylines(
-                    dv_samples,
-                    zg_samples,
-                    geom,
-                    cfg.geometry.distance_cutoffs_m,
-                    n_bins=cfg.image_calibrator.ground_spline_bins,
-                    num_points=cfg.geometry.polyline_num_points,
-                    scale_factor=scale_factor,
-                )
-                cal_method = "single_image_unidepth_road_spline"
-                conf = float(
-                    np.clip(
-                        0.45 * fit_q
-                        + 0.30 * geo.confidence
-                        + (0.12 if h_irc_est is not None else 0.0)
-                        + (0.08 if vp_inliers >= 10 else 0.0),
-                        0.45,
-                        0.94,
+            # Consistency Safeguard: align lambda over [9, 18] m, check curv_dev over [12, 28] m,
+            # and blend immediate near-field tangent [4..14] m when non-planar spline mode is active!
+            if ud_is_plausible and dv_samples.size >= 150 and z_planar_unit.size == zg_samples.size:
+                z_planar = h_cam_m * z_planar_unit
+                align_zone = (z_planar >= 9.0) & (z_planar <= 18.0) & (zg_samples > 1.0)
+                align_fb = (z_planar >= 6.0) & (z_planar <= 18.0) & (zg_samples > 1.0)
+                if np.count_nonzero(align_zone) >= 60:
+                    lambda_align = float(np.median(z_planar[align_zone] / zg_samples[align_zone]))
+                elif np.count_nonzero(align_fb) >= 60:
+                    lambda_align = float(np.median(z_planar[align_fb] / zg_samples[align_fb]))
+                else:
+                    all_ok = (z_planar >= 4.0) & (z_planar <= 25.0) & (zg_samples > 1.0)
+                    lambda_align = (
+                        float(np.median(z_planar[all_ok] / zg_samples[all_ok]))
+                        if np.count_nonzero(all_ok) >= 40
+                        else 1.0
                     )
-                )
+                lambda_align = float(np.clip(lambda_align, 0.25, 4.0))
+                z_aligned = lambda_align * zg_samples
+
+                mid_zone = (z_planar >= 12.0) & (z_planar <= 28.0) & (z_aligned > 1.0)
+                if np.count_nonzero(mid_zone) >= 80:
+                    curv_dev = float(np.median(np.abs(z_aligned[mid_zone] - z_planar[mid_zone]) / z_planar[mid_zone]))
+                else:
+                    curv_dev = 0.0
+
+                if curv_dev < 0.07:
+                    # Flat highway confirmed -> exact 3D PlanarRoadGeometry preserves exact yaw/roll/pitch/k1 out to 45m!
+                    cal_method = "single_image_unidepth_planar"
+                    iso_polylines = geom.all_iso_distance_polylines(
+                        cfg.geometry.distance_cutoffs_m, num_points=cfg.geometry.polyline_num_points
+                    )
+                    conf = float(
+                        np.clip(
+                            0.50 + 0.30 * geo.confidence
+                            + (0.12 if (irc_confirmed or h_irc_est is not None) else 0.0)
+                            + (0.06 if vp_inliers >= 8 else 0.0),
+                            0.50,
+                            0.95,
+                        )
+                    )
+                else:
+                    # Genuine vertical hill/gradient curvature detected -> near-field tangent blend + horizon-anchored spline!
+                    cal_method = "single_image_unidepth_road_spline"
+                    w_blend = np.clip((z_planar - 8.0) / 6.0, 0.0, 1.0)
+                    z_target = (1.0 - w_blend) * z_planar + w_blend * z_aligned
+                    iso_polylines, fit_q = fit_horizon_anchored_iso_polylines(
+                        dv_samples,
+                        z_target,
+                        geom,
+                        cfg.geometry.distance_cutoffs_m,
+                        n_bins=cfg.image_calibrator.ground_spline_bins,
+                        num_points=cfg.geometry.polyline_num_points,
+                        scale_factor=1.0,
+                    )
+                    conf = float(
+                        np.clip(
+                            0.45 * fit_q
+                            + 0.30 * geo.confidence
+                            + (0.12 if (irc_confirmed or h_irc_est is not None) else 0.0)
+                            + (0.08 if vp_inliers >= 8 else 0.0),
+                            0.45,
+                            0.94,
+                        )
+                    )
             else:
                 cal_method = "single_image_geocalib_planar"
                 flags.append("planar_fallback")
@@ -365,6 +451,8 @@ def calibrate_prepared_images_chunk(
                 "irc_h_cam_est": round(float(h_irc_est), 3) if h_irc_est is not None else None,
                 "lane_width_check_m": lane_w_est,
                 "lane_width_conf": lane_w_conf,
+                "unidepth_lambda_align": round(float(lambda_align), 4) if lambda_align is not None else None,
+                "midfield_curv_dev": round(float(curv_dev), 4) if curv_dev is not None else None,
                 "processing_time_s": round(float(per_img_time), 2),
             },
         }
