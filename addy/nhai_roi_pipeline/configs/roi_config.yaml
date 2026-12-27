@@ -34,7 +34,8 @@ osd:
   steady_speed_std_max_kmh: 3.5
   steady_min_speed_kmh: 22.0
   # Multi-frame static-bonnet subtraction toggle in video mode for bright-bonnet OCR
-  enable_bonnet_bg_suppression: true
+  # Disabled: subtracting temporal median erases static CP PLUS / N 28. / KM/H tokens; replaced by high-gamma glyph isolation
+  enable_bonnet_bg_suppression: false
 
 geometry:
   # Valid vanishing point normalized vertical range (extended to 0.88 for steep mountain stretches like Ramban-Banihal)
@@ -60,7 +61,7 @@ geometry:
 video_calibrator:
   # Working resolution for optical flow & ego mask computation (upsampled back to native W x H)
   flow_work_width: 960
-  ego_mask_num_pairs: 80
+  ego_mask_num_pairs: 36
   ego_static_flow_max_px: 0.90 # At flow_work_width scale
   ego_persistence_thresh: 0.72
   # Border-anchor enforcement so semi-transparent mid-frame windshield reflections are NEVER masked
@@ -69,7 +70,7 @@ video_calibrator:
   ego_max_side_fraction: 0.14
   ego_max_top_fraction: 0.12
   # Straight-road selection for GeoCalib + VP RANSAC
-  geocalib_num_frames: 30
+  geocalib_num_frames: 24
   straight_flow_asymmetry_max: 0.32
   # Lucas-Kanade physics height solver
   lk_num_windows: 5

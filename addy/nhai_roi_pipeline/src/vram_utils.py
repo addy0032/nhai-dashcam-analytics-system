@@ -20,7 +20,7 @@ _CUDA_CONFIGURED = False
 
 
 def configure_cuda_performance() -> None:
-    """Enable TF32 matmul, cuDNN benchmark autotuning, and PyTorch native SDPA once."""
+    """Enable TF32 matmul, cuDNN benchmark autotuning, and WDDM-safe VRAM pool cap once."""
     global _CUDA_CONFIGURED
     if _CUDA_CONFIGURED:
         return
@@ -28,6 +28,14 @@ def configure_cuda_performance() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
+        try:
+            # Cap PyTorch allocator pool at ~73% (~5.98 GB on 8 GB RTX 4060) so resident ModelPool (~4.9 GB)
+            # + concurrent onnxruntime-gpu (256 MB) + CUDA context + Windows 11 DWM stay < 7.1 GB physical VRAM.
+            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            if total_gb <= 9.0:
+                torch.cuda.set_per_process_memory_fraction(0.73, device=0)
+        except Exception:
+            pass
     _CUDA_CONFIGURED = True
 
 
@@ -39,7 +47,7 @@ def get_device(preferred: str = "cuda") -> torch.device:
     return torch.device("cpu")
 
 
-def trim_cuda_cache_if_high(threshold_mb: float = 5800.0) -> None:
+def trim_cuda_cache_if_high(threshold_mb: float = 4950.0) -> None:
     """Release fragmented allocator blocks if reserved VRAM approaches WDDM spill ceiling."""
     if not torch.cuda.is_available():
         return

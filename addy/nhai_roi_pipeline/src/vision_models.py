@@ -328,10 +328,13 @@ def _extract_geocalib_item(
             # while scaling k1 by (f_new / f_old)^2 and preserving visual horizon v_vp_visual!
             new_fx = expected_K.fx
             f_scale = new_fx / max(fx_orig, 1e-3)
-            k1 = float(np.clip(k1 * (f_scale ** 2), -0.14, 0.06))
+            k1 = k1 * (f_scale ** 2)
             fx_orig = new_fx
             fy_orig = new_fx
             pitch_deg = float(np.clip(math.degrees(math.atan2(v_vp_visual - cy_orig, fy_orig)), -35.0, 35.0))
+        # Physical CP-F86C 3.0mm lens barrel distortion prior (true k1 ~ -0.04; prevents curved white
+        # bonnets from curling outer 9m/10m contours via k1 = -0.10..-0.11)
+        k1 = float(np.clip(k1, -0.068, -0.015))
 
     K = CameraIntrinsics(
         width=orig_w,

@@ -57,6 +57,7 @@ from .vision_models import (
     run_mapillary_segmentation_single,
     run_unidepth_batch,
 )
+from .vram_utils import trim_cuda_cache_if_high
 
 logger = logging.getLogger(__name__)
 
@@ -966,11 +967,37 @@ def _seed_stratified_road_features(
     grid_cols: int = 6,
     max_per_cell: int = 16,
 ) -> np.ndarray:
-    """Seed high-recall asphalt & lane-edge features across a stratified 4x6 spatial grid."""
-    W = gray_clahe.shape[1]
+    """Seed high-recall 2D asphalt & dash-cap features while rejecting 1D continuous longitudinal stripes.
+
+    Requires transverse vertical Sobel support (`|gy| >= 0.45 * |gx|` and `|gy| >= 6.0`) so pure
+    1D longitudinal solid white lane lines on fresh black expressway asphalt cannot suffer LK aperture drift.
+    """
+    H_g, W = gray_clahe.shape[:2]
     min_dist = max(6, int(round(0.0045 * W)))
-    y_edges = np.linspace(v_top, v_bot, grid_rows + 1, dtype=int)
-    x_edges = np.linspace(u_left, u_right, grid_cols + 1, dtype=int)
+    v_top_c = max(0, min(int(v_top), H_g - 1))
+    v_bot_c = max(v_top_c + 1, min(int(v_bot), H_g))
+    u_left_c = max(0, min(int(u_left), W - 1))
+    u_right_c = max(u_left_c + 1, min(int(u_right), W))
+
+    roi_g = gray_clahe[v_top_c:v_bot_c, u_left_c:u_right_c]
+    abs_gx = np.abs(cv2.Sobel(roi_g, cv2.CV_32F, 1, 0, ksize=3))
+    abs_gy = np.abs(cv2.Sobel(roi_g, cv2.CV_32F, 0, 1, ksize=3))
+    eig = cv2.cornerEigenValsAndVecs(roi_g, blockSize=9, ksize=3)
+    l1, l2 = eig[:, :, 0], eig[:, :, 1]
+    l_min = np.minimum(l1, l2)
+    l_max = np.maximum(l1, l2)
+    isotropy_ok = l_min >= (0.045 * np.maximum(l_max, 1e-7))
+    roi_trap = trap_mask[v_top_c:v_bot_c, u_left_c:u_right_c] > 0
+
+    trans_ok = roi_trap & (abs_gy >= 0.45 * abs_gx) & (abs_gy >= 6.0) & isotropy_ok
+    if int(np.count_nonzero(trans_ok)) < 160:
+        trans_ok = roi_trap & (abs_gy >= 0.35 * abs_gx) & (abs_gy >= 4.0) & (l_min >= 0.025 * np.maximum(l_max, 1e-7))
+
+    gated_mask = np.zeros_like(trap_mask, dtype=np.uint8)
+    gated_mask[v_top_c:v_bot_c, u_left_c:u_right_c] = np.where(trans_ok, 255, 0).astype(np.uint8)
+
+    y_edges = np.linspace(v_top_c, v_bot_c, grid_rows + 1, dtype=int)
+    x_edges = np.linspace(u_left_c, u_right_c, grid_cols + 1, dtype=int)
 
     all_pts: list[np.ndarray] = []
     for r in range(grid_rows):
@@ -981,13 +1008,15 @@ def _seed_stratified_road_features(
             x1, x2 = int(x_edges[c]), int(x_edges[c + 1])
             if x2 - x1 < 8:
                 continue
-            cell_mask = trap_mask[y1:y2, x1:x2]
-            if np.count_nonzero(cell_mask) < 60:
+            if np.count_nonzero(trap_mask[y1:y2, x1:x2]) < 60:
+                continue
+            cell_mask = gated_mask[y1:y2, x1:x2]
+            if np.count_nonzero(cell_mask) < 4:
                 continue
             pts = cv2.goodFeaturesToTrack(
                 gray_clahe[y1:y2, x1:x2],
                 maxCorners=max_per_cell,
-                qualityLevel=0.003,
+                qualityLevel=0.005,
                 minDistance=min_dist,
                 mask=cell_mask,
                 blockSize=5,
@@ -1252,6 +1281,7 @@ def _solve_h_cam_lucas_kanade(
         winSize=(lk_win, lk_win),
         maxLevel=4,
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+        minEigThreshold=1e-3,
     )
     clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
 
@@ -1265,6 +1295,15 @@ def _solve_h_cam_lucas_kanade(
     road_h = max(24.0, float(v_bonnet) - v_vp)
     v_top = int(np.clip(round(v_vp + vc.lk_road_top_frac * road_h), 0, H - 12))
     v_bot = int(np.clip(round(v_vp + vc.lk_road_bottom_frac * road_h), v_top + 10, max(v_top + 12, v_bonnet - r_patch)))
+    # Cap v_top so seeded LK points lie at nominal planar ground distance <= 24.0 m
+    nom_geom = PlanarRoadGeometry(
+        intrinsics=K, u_vp=u_vp, v_vp=v_vp, roll_deg=roll_deg, h_cam_m=cfg.geometry.h_cam_nominal_m
+    )
+    _, v_24m_val, ok_24m = nom_geom.ground_to_pixel(0.0, 24.0, apply_distortion=True)
+    if bool(ok_24m):
+        v_24m_px = int(round(float(v_24m_val)))
+        if v_24m_px < (v_bot - 16):
+            v_top = max(v_top, v_24m_px)
     half_w = vc.lk_road_half_width_norm * W
 
     u_left = int(max(0, round(u_vp - half_w * 1.25)))
@@ -1707,8 +1746,13 @@ def finalize_video_gpu_stage(
     cal_method = "video_lk_physics"
     conf = 0.90 if lk_inliers >= 40 else 0.85
     ud_rep_cached: UniDepthOutput | None = None
-    if h_lk is not None and cfg.geometry.h_cam_min_m <= h_lk <= cfg.geometry.h_cam_max_m:
-        h_cam_m = h_lk
+    lk_extended_cab = (
+        h_lk is not None
+        and lk_inliers >= 12
+        and (cfg.geometry.h_cam_max_m < h_lk <= 2.65)
+    )
+    if (h_lk is not None and cfg.geometry.h_cam_min_m <= h_lk <= cfg.geometry.h_cam_max_m) or lk_extended_cab:
+        h_cam_m = min(float(h_lk), cfg.geometry.h_cam_max_m - 0.05) if lk_extended_cab else float(h_lk)
     else:
         if h_lk is not None:
             flags.append(f"lk_out_of_bounds_{h_lk:.2f}m")
@@ -1736,12 +1780,13 @@ def finalize_video_gpu_stage(
     )
     h_pre_check = h_cam_m
     if cal_method == "video_lk_physics":
+        bev_hi_thresh = 4.40 if lane_w_conf >= 0.80 else 4.65
         bev_anomaly = (
             lane_w_est is not None
             and lane_w_conf >= 0.45
-            and (lane_w_est > 4.65 or lane_w_est < 2.90)
+            and (lane_w_est > bev_hi_thresh or lane_w_est < 2.90)
         )
-        cp_range_anomaly = (resolved_profile == "cp_f86c") and not (1.32 <= h_cam_m <= 1.85)
+        cp_range_anomaly = lk_extended_cab or ((resolved_profile == "cp_f86c") and not (1.32 <= h_cam_m <= 1.85))
         if bev_anomaly or cp_range_anomaly:
             h_ud_chk, ud_rep_cached = _estimate_h_cam_from_unidepth(
                 unidepth_samples, K, u_vp, v_vp, roll_med, ego_full, v_bonnet, cfg, seg_first=seg_rep
@@ -1757,17 +1802,18 @@ def finalize_video_gpu_stage(
                 if (h_ud_chk is not None and 1.15 <= h_ud_chk <= 2.05)
                 else None
             )
+            reg_hi = 1.88 if lk_extended_cab else cfg.geometry.h_cam_max_m
             if h_ud_ok is not None and h_bev is not None and abs(h_bev - h_ud_ok) <= 0.42:
                 h_reg = 0.35 * h_bev + 0.35 * h_ud_ok + 0.30 * h_cam_m
-                if abs(h_reg - h_cam_m) >= 0.12:
-                    h_cam_m = float(np.clip(h_reg, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
+                if abs(h_reg - h_cam_m) >= 0.12 or lk_extended_cab:
+                    h_cam_m = float(np.clip(h_reg, cfg.geometry.h_cam_min_m, reg_hi))
                     flags.append("lk_multicue_regularized")
-            elif h_ud_ok is not None and abs(h_cam_m - h_ud_ok) >= 0.25:
+            elif h_ud_ok is not None and (abs(h_cam_m - h_ud_ok) >= 0.25 or lk_extended_cab):
                 h_reg = 0.65 * h_ud_ok + 0.35 * h_cam_m
-                h_cam_m = float(np.clip(h_reg, 1.35, 1.95))
+                h_cam_m = float(np.clip(h_reg, 1.35, min(1.95, reg_hi)))
                 flags.append("lk_unidepth_regularized")
-            elif h_bev is not None and bev_anomaly:
-                h_cam_m = float(np.clip(0.65 * h_bev + 0.35 * h_cam_m, cfg.geometry.h_cam_min_m, cfg.geometry.h_cam_max_m))
+            elif h_bev is not None and (bev_anomaly or lk_extended_cab):
+                h_cam_m = float(np.clip(0.65 * h_bev + 0.35 * h_cam_m, cfg.geometry.h_cam_min_m, reg_hi))
                 flags.append("lk_bev_regularized")
     elif lane_w_est is not None and lane_w_conf >= 0.35:
         h_lane = h_cam_m * (cfg.geometry.irc_lane_width_m / lane_w_est)
@@ -1815,7 +1861,10 @@ def finalize_video_gpu_stage(
                 if np.count_nonzero(mid_zone) >= 80
                 else 0.0
             )
-            if curv_dev >= 0.07 or force_non_planar:
+            # Require curv_dev >= 0.11 on flat/high-horizon expressway clips (v_vp_norm < 0.65) so routine
+            # 5-minute urban flyover ramps (e.g. 0000021) never false-trigger non_planar_hilly; keep 0.07 for mountains.
+            curv_thresh = 0.07 if ((v_vp / float(meta.height)) >= 0.65) else 0.11
+            if curv_dev >= curv_thresh or force_non_planar:
                 flags.append("non_planar_hilly")
                 cal_method = f"{cal_method}+unidepth_non_planar"
                 # Near-field tangent blend: lock 4m..8m to local planar tangent while 14m..45m follows hill curvature
@@ -1859,6 +1908,7 @@ def finalize_video_gpu_stage(
     mid_rec = moving_recs[len(moving_recs) // 2] if moving_recs else None
 
     gpu_time_s = round(time.perf_counter() - t_gpu_start, 2)
+    trim_cuda_cache_if_high()
     elapsed_s = round(prep.cpu_time_s + gpu_time_s, 2)
     roi_dict: dict[str, Any] = {
         "source_path": str(vpath.resolve()),
