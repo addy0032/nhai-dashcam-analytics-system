@@ -240,13 +240,19 @@ class PlanarRoadGeometry:
         v_grid = np.clip(v_grid, 0.0, float(K.height - 1))
         return [[round(float(ui), 2), round(float(vi), 2)] for ui, vi in zip(u_grid, v_grid)]
 
-    def pixel_to_ground(
+    def pixel_to_plane(
         self,
         u: np.ndarray | float,
         v: np.ndarray | float,
+        h_above_road_m: float = 0.0,
         is_undistorted: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Project pixel(s) (u, v) onto the flat road plane Y_w = h_cam_m."""
+        """Project pixel(s) (u, v) onto horizontal plane at elevation `h_above_road_m` above road.
+
+        World plane is `Y_w = h_cam_m - h_above_road_m`. Handles BOTH planes below camera
+        (`h_above_road_m < h_cam_m`, pixels below horizon) AND elevated planes above camera
+        (`h_above_road_m > h_cam_m`, e.g. overhead VMS/luminaire pixels above horizon).
+        """
         K = self.intrinsics
         u_arr = np.asarray(u, dtype=np.float64)
         v_arr = np.asarray(v, dtype=np.float64)
@@ -264,26 +270,44 @@ class PlanarRoadGeometry:
         d_y = self.n_c[0] * x_n + self.n_c[1] * y_n + self.n_c[2]
         d_z = self.f_c[0] * x_n + self.f_c[1] * y_n + self.f_c[2]
 
-        valid = (d_y > 1e-6) & (d_z > 1e-6)
-        safe_dy = np.where(valid, d_y, 1.0)
-        t = self.h_cam_m / safe_dy
+        delta_y = float(self.h_cam_m - float(h_above_road_m))
+        if abs(delta_y) <= 1e-5:
+            valid = np.zeros_like(d_y, dtype=bool)
+            return np.full_like(d_x, np.nan), np.full_like(d_z, np.inf), valid
+
+        # Ray parameter t = delta_y / d_y must be strictly positive and forward (t * d_z > 0)
+        same_sign = (delta_y * d_y) > 1e-7
+        safe_dy = np.where(same_sign, d_y, 1.0)
+        t = np.where(same_sign, delta_y / safe_dy, -1.0)
+        valid = same_sign & (t > 1e-5) & ((t * d_z) > 1e-4)
         X_w = np.where(valid, t * d_x, np.nan)
         Z_w = np.where(valid, t * d_z, np.inf)
         return X_w, Z_w, valid
 
-    def ground_to_pixel(
+    def pixel_to_ground(
+        self,
+        u: np.ndarray | float,
+        v: np.ndarray | float,
+        is_undistorted: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Project pixel(s) (u, v) onto the flat road plane Y_w = h_cam_m."""
+        return self.pixel_to_plane(u, v, h_above_road_m=0.0, is_undistorted=is_undistorted)
+
+    def world_3d_to_pixel(
         self,
         X_w: np.ndarray | float,
+        H_above_road_m: np.ndarray | float,
         Z_w: np.ndarray | float,
         apply_distortion: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Project world ground points (X_w, h_cam_m, Z_w) into image pixels (u, v)."""
+        """Project 3D world points at elevation `H_above_road_m` above road (`Y_w = h_cam_m - H`) into `(u, v, valid)`."""
         K = self.intrinsics
-        X_arr, Z_arr = np.broadcast_arrays(
+        X_arr, H_arr, Z_arr = np.broadcast_arrays(
             np.asarray(X_w, dtype=np.float64),
+            np.asarray(H_above_road_m, dtype=np.float64),
             np.asarray(Z_w, dtype=np.float64),
         )
-        Y_arr = np.full_like(X_arr, self.h_cam_m)
+        Y_arr = self.h_cam_m - H_arr
 
         P_cx = self.r_c[0] * X_arr + self.n_c[0] * Y_arr + self.f_c[0] * Z_arr
         P_cy = self.r_c[1] * X_arr + self.n_c[1] * Y_arr + self.f_c[1] * Z_arr
@@ -302,6 +326,15 @@ class PlanarRoadGeometry:
         u = K.cx + K.fx * x_d
         v = K.cy + K.fy * y_d
         return u, v, valid
+
+    def ground_to_pixel(
+        self,
+        X_w: np.ndarray | float,
+        Z_w: np.ndarray | float,
+        apply_distortion: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Project world ground points (X_w, h_cam_m, Z_w) into image pixels (u, v)."""
+        return self.world_3d_to_pixel(X_w, 0.0, Z_w, apply_distortion=apply_distortion)
 
     def iso_distance_polyline(self, z_m: float, num_points: int = 48) -> list[list[float]]:
         """Compute a full-width 2D iso-distance polyline at longitudinal distance z_m (metres)."""
@@ -1249,26 +1282,165 @@ def _interpolate_iso_polyline(roi_dict: dict[str, Any], z_max_m: float) -> list[
     return []
 
 
+def geometry_from_roi_dict(roi_dict: dict[str, Any]) -> PlanarRoadGeometry:
+    """Reconstruct `PlanarRoadGeometry` directly from a standardized ROI calibration dictionary."""
+    W = int(roi_dict["width"])
+    H = int(roi_dict["height"])
+    intr = roi_dict.get("intrinsics") or {}
+    vp = roi_dict.get("vanishing_point") or {"u": W / 2.0, "v": H * 0.58}
+    fx = float(intr.get("fx", (W / 2.0) / math.tan(math.radians(53.0))))
+    fy = float(intr.get("fy", fx))
+    cx = float(intr.get("cx", W / 2.0))
+    cy = float(intr.get("cy", H / 2.0))
+    k1 = float(roi_dict.get("k1", intr.get("k1", 0.0)))
+    K = CameraIntrinsics(width=W, height=H, fx=fx, fy=fy, cx=cx, cy=cy, k1=k1)
+    return PlanarRoadGeometry(
+        intrinsics=K,
+        u_vp=float(vp["u"]),
+        v_vp=float(vp["v"]),
+        roll_deg=float(roi_dict.get("roll_deg", 0.0)),
+        h_cam_m=float(roi_dict.get("h_cam_m", 1.55)),
+    )
+
+
+def prune_floating_ego_mask_components(
+    ego_mask: np.ndarray,
+    osd_boxes_xyxy: list[list[int]] | list[tuple[int, int, int, int]] | None = None,
+    frame_bgr: np.ndarray | None = None,
+) -> np.ndarray:
+    """Purge disconnected non-bottom-touching floating ego_vehicle_mask blobs.
+
+    Keeps ONLY connected components that:
+      1. Physically touch the bottom border of the frame (`y + h >= H - 3`) — excluding detached
+         hollow lower-road side-asphalt grazes (`bot_cols < 0.40 * w`) alongside an existing hood; OR
+      2. Overlap a detected `osd.boxes_xyxy` region (e.g. bottom-left `CP PLUS` strip or top-left OSD); OR
+      3. Are verified dark opaque full-height windshield A-pillars (`y <= 0.25*H`, `h >= 0.40*H`,
+         `w <= 0.14*W`, touching `x <= 3` or `x + w >= W - 3`, `mean_L < 80`) or dark top-center
+         mirror mounts (`0.30*W <= x`, `x + w <= 0.70*W`, `y <= 3`, `mean_L < 75`).
+    """
+    H, W = ego_mask.shape[:2]
+    m = (np.asarray(ego_mask) > 0).astype(np.uint8)
+    if not np.any(m):
+        return m
+
+    num_cc, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if num_cc <= 1:
+        return np.zeros((H, W), dtype=np.uint8)
+
+    gray: np.ndarray | None = None
+    if frame_bgr is not None and frame_bgr.shape[:2] == (H, W):
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+
+    pad_ox = max(6, int(round(0.008 * W)))
+    pad_oy = max(6, int(round(0.012 * H)))
+    osd_rects: list[tuple[int, int, int, int]] = []
+    for box in osd_boxes_xyxy or []:
+        if len(box) == 4:
+            osd_rects.append(
+                (
+                    int(round(float(box[0]))) - pad_ox,
+                    int(round(float(box[1]))) - pad_oy,
+                    int(round(float(box[2]))) + pad_ox,
+                    int(round(float(box[3]))) + pad_oy,
+                )
+            )
+
+    min_area = max(24, int(round(40.0 * ((W * H) / (2560.0 * 1440.0)))))
+
+    # Identify if a full-width primary vehicle bonnet already spans >= 56% of frame width at bottom
+    primary_hood_area = 0
+    primary_hood_top = H
+    has_wide_hood = False
+    for cid in range(1, num_cc):
+        x = int(stats[cid, cv2.CC_STAT_LEFT])
+        y = int(stats[cid, cv2.CC_STAT_TOP])
+        w = int(stats[cid, cv2.CC_STAT_WIDTH])
+        h = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if (y + h) >= (H - 3) and w >= int(round(0.56 * W)) and area > primary_hood_area:
+            has_wide_hood = True
+            primary_hood_area = area
+            primary_hood_top = y
+
+    out = np.zeros((H, W), dtype=np.uint8)
+    for cid in range(1, num_cc):
+        x = int(stats[cid, cv2.CC_STAT_LEFT])
+        y = int(stats[cid, cv2.CC_STAT_TOP])
+        w = int(stats[cid, cv2.CC_STAT_WIDTH])
+        h = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+
+        overlaps_osd = any(
+            not (x + w < bx1 or x > bx2 or y + h < by1 or y > by2)
+            for bx1, by1, bx2, by2 in osd_rects
+        )
+        if overlaps_osd:
+            out[labels == cid] = 1
+            continue
+
+        touches_bot = (y + h) >= (H - 3)
+        if touches_bot:
+            bot_cols = int(np.count_nonzero(np.any(labels[max(0, H - 3) :, :] == cid, axis=0)))
+            # Reject detached lower-road side-asphalt grazes (e.g. 0000035/0000031 right-edge dark asphalt
+            # blob that barely touches H-1 over <40% of its width while ballooning higher than the hood)
+            if has_wide_hood and area < int(0.25 * primary_hood_area):
+                touches_side = (x <= 4) or (x + w >= W - 4)
+                if touches_side and y > int(0.35 * H) and (bot_cols < int(round(0.42 * w)) or y < primary_hood_top - int(0.015 * H)):
+                    continue
+            # Even without a wide hood, reject tall side-border lower-half vehicle/asphalt blobs (y in 0.35..0.87*H)
+            # that are neither an upper-windshield A-pillar nor a low solid bottom corner cowl
+            if ((x <= 4) or (x + w >= W - 4)) and int(0.35 * H) < y < int(0.875 * H) and bot_cols < int(round(0.42 * w)):
+                continue
+            out[labels == cid] = 1
+            continue
+
+        # Non-bottom-touching, non-OSD component: ONLY keep true full-height dark side A-pillar or top-center mirror
+        comp_mask = labels == cid
+        is_side_pillar = (
+            ((x <= 3) or (x + w >= W - 3))
+            and y <= int(round(0.25 * H))
+            and h >= int(round(0.40 * H))
+            and w <= int(round(0.14 * W))
+        )
+        is_top_center_mirror = (
+            y <= 3
+            and (y + h) <= int(round(0.12 * H))
+            and x >= int(round(0.30 * W))
+            and (x + w) <= int(round(0.70 * W))
+            and h >= int(round(0.035 * H))
+        )
+        if is_side_pillar:
+            if gray is None or float(np.mean(gray[comp_mask])) < 80.0:
+                out[comp_mask] = 1
+        elif is_top_center_mirror and gray is not None and float(np.mean(gray[comp_mask])) < 75.0:
+            out[comp_mask] = 1
+
+    return out
+
+
 def build_ignore_mask(
     roi_dict: dict[str, Any],
     z_max_m: float,
     horizon_margin_norm: float = 0.015,
 ) -> dict[str, Any]:
-    """Build training ignore mask & polygons for a class cutoff distance z_max_m.
+    """Build full-width flat-ground (`H = 0`) training ignore mask & polygons for cutoff `z_max_m`.
 
-    Computes:
-        ignore_mask = ego_vehicle_mask U distant_road_band(iso_line(z_max_m) -> horizon - 0.015*H)
+    Unions `ego_vehicle_mask` with the full-width `[0, W - 1]` distant ground band from
+    `iso_line(z_max_m)` up to `horizon_polyline - horizon_margin_norm * H` (used strictly for flat
+    `H = 0` pavement/asphalt surface classes in Model 2).
     """
     W = int(roi_dict["width"])
     H = int(roi_dict["height"])
 
-    ego_field = roi_dict.get("ego_vehicle_mask", {})
-    if isinstance(ego_field, dict) and "rle" in ego_field and ego_field["rle"].get("counts"):
-        ego_mask = decode_coco_rle(ego_field["rle"])
+    ego = roi_dict.get("ego_vehicle_mask", {})
+    if isinstance(ego, dict) and ego.get("rle", {}).get("counts"):
+        ego_mask = decode_coco_rle(ego["rle"])
         if ego_mask.shape != (H, W):
             ego_mask = cv2.resize(ego_mask, (W, H), interpolation=cv2.INTER_NEAREST)
-    elif isinstance(ego_field, dict) and ego_field.get("polygons"):
-        ego_mask = polygons_to_mask(ego_field["polygons"], W, H)
+    elif isinstance(ego, dict) and ego.get("polygons"):
+        ego_mask = polygons_to_mask(ego["polygons"], W, H)
     else:
         ego_mask = np.zeros((H, W), dtype=np.uint8)
 
@@ -1278,16 +1450,23 @@ def build_ignore_mask(
     u_vp = float(vp["u"])
     v_vp = float(vp["v"])
     slope = math.tan(math.radians(roll_deg))
-    margin_px = horizon_margin_norm * H
+    margin_px = float(horizon_margin_norm) * H
+
+    hor_pts = roi_dict.get("horizon_polyline", [])
+    if len(hor_pts) >= 2:
+        hor_arr = np.asarray(hor_pts, dtype=np.float64)
+        ord_h = np.argsort(hor_arr[:, 0])
+        hor_u, hor_v = hor_arr[ord_h, 0], hor_arr[ord_h, 1]
+    else:
+        hor_u = np.array([0.0, float(W - 1)], dtype=np.float64)
+        hor_v = np.clip(v_vp + (hor_u - u_vp) * slope, 0.0, float(H - 1))
 
     distant_mask = np.zeros((H, W), dtype=np.uint8)
     distant_band_poly: list[list[float]] = []
 
     if len(iso_pts) >= 2:
         iso_arr = np.asarray(iso_pts, dtype=np.float64)
-        order = np.argsort(iso_arr[:, 0])
-        iso_arr = iso_arr[order]
-
+        iso_arr = iso_arr[np.argsort(iso_arr[:, 0])]
         u_vals = iso_arr[:, 0].copy()
         v_bot = iso_arr[:, 1].copy()
         if u_vals[0] > 0.0:
@@ -1297,25 +1476,17 @@ def build_ignore_mask(
             u_vals = np.concatenate((u_vals, [float(W - 1)]))
             v_bot = np.concatenate((v_bot, [v_bot[-1]]))
 
-        hor_pts = roi_dict.get("horizon_polyline", [])
-        if len(hor_pts) >= 2:
-            hor_arr = np.asarray(hor_pts, dtype=np.float64)
-            ord_h = np.argsort(hor_arr[:, 0])
-            v_top = np.clip(np.interp(u_vals, hor_arr[ord_h, 0], hor_arr[ord_h, 1]) - margin_px, 0.0, float(H - 1))
-        else:
-            v_top = np.clip(v_vp + (u_vals - u_vp) * slope - margin_px, 0.0, float(H - 1))
+        v_top = np.clip(np.interp(u_vals, hor_u, hor_v) - margin_px, 0.0, float(H - 1))
         v_bot = np.clip(np.maximum(v_bot, v_top + 1.0), 0.0, float(H - 1))
-
         top_pts = [[round(float(u), 2), round(float(v), 2)] for u, v in zip(u_vals, v_top)]
         bot_pts = [[round(float(u), 2), round(float(v), 2)] for u, v in zip(u_vals[::-1], v_bot[::-1])]
         distant_band_poly = top_pts + bot_pts
-
-        poly_np = np.round(np.asarray(distant_band_poly, dtype=np.float64)).astype(np.int32)
-        cv2.fillPoly(distant_mask, [poly_np], 1)
+        if len(distant_band_poly) >= 3:
+            poly_np = np.round(np.asarray(distant_band_poly, dtype=np.float64)).astype(np.int32)
+            cv2.fillPoly(distant_mask, [poly_np], 1)
 
     combined = ((ego_mask > 0) | (distant_mask > 0)).astype(np.uint8)
     polygons = mask_to_polygons(combined, simplify_eps_frac=0.003)
-
     return {
         "mask": combined,
         "polygons": polygons,

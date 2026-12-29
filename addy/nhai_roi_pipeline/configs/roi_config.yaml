@@ -55,7 +55,7 @@ geometry:
   # Distance cutoffs required by NHAI RFP (metres)
   distance_cutoffs_m: [4, 5, 6, 8, 9, 10, 14, 15, 16, 18, 20, 22, 25, 28, 30, 35, 40, 45]
   # Highlighted distance contours for visual QA overlays and CVAT guides
-  qa_highlight_cutoffs_m: [9, 10, 15, 20, 25, 35, 45]
+  qa_highlight_cutoffs_m: [5, 9, 10, 15, 20, 25, 35, 45]
   polyline_num_points: 48
 
 video_calibrator:
@@ -115,6 +115,7 @@ export:
   vp_color_bgr: [255, 0, 255]
   # Distinct BGR colors for highlighted QA distance lines
   cutoff_colors_bgr:
+    5: [220, 255, 0]
     9: [0, 255, 128]
     10: [0, 230, 255]
     15: [0, 180, 255]

@@ -16,13 +16,39 @@ from jinja2 import Template
 
 from .config import PipelineConfig
 from .geometry import assert_strict_iso_monotonicity, build_ignore_mask, decode_coco_rle, polygons_to_mask
+from .roi_masks import (
+    CLASS_ROI_ALIASES,
+    CLASS_ROI_REGISTRY,
+    ClassROISpec,
+    apply_ego_neutral_fill,
+    build_class_ignore_mask,
+    build_multiclass_ignore_masks,
+    check_instance_in_class_roi,
+    compute_foreground_tile_windows,
+    get_class_roi_spec,
+    pixel_to_metric_xz,
+    slice_ground_marking_strips,
+    slice_vertical_wall_bays,
+)
 
 __all__ = [
+    "CLASS_ROI_ALIASES",
+    "CLASS_ROI_REGISTRY",
+    "ClassROISpec",
+    "apply_ego_neutral_fill",
     "assert_strict_iso_monotonicity",
+    "build_class_ignore_mask",
     "build_ignore_mask",
+    "build_multiclass_ignore_masks",
+    "check_instance_in_class_roi",
+    "compute_foreground_tile_windows",
     "encode_qa_jpeg_b64",
+    "get_class_roi_spec",
+    "pixel_to_metric_xz",
     "save_roi_json",
     "save_roi_manifest",
+    "slice_ground_marking_strips",
+    "slice_vertical_wall_bays",
     "render_transparent_overlay_png",
     "render_svg_overlay",
     "render_composite_preview",
@@ -98,15 +124,17 @@ def _decode_ego_mask_from_roi(roi_dict: dict[str, Any]) -> np.ndarray:
     return np.zeros((H, W), dtype=np.uint8)
 
 
-# Staggered normalized horizontal badge anchor columns so none of the 7 highlight cutoffs collide
+# Staggered normalized horizontal badge anchor columns across [0, W-1]
+# so none of the 8 highlight cutoffs (5, 9, 10, 15, 20, 25, 35, 45) collide and 5m clears left OSD
 _BADGE_U_NORM: dict[int, float] = {
-    9: 0.90,
-    10: 0.07,
-    15: 0.78,
-    20: 0.19,
-    25: 0.66,
-    35: 0.31,
-    45: 0.88,
+    5: 0.62,
+    9: 0.88,
+    10: 0.10,
+    15: 0.76,
+    20: 0.22,
+    25: 0.56,
+    35: 0.34,
+    45: 0.84,
 }
 
 
@@ -180,12 +208,12 @@ def render_transparent_overlay_png(
             line_type=cv2.LINE_AA,
         )
 
-    # 3. Color-coded distance-labelled iso-distance polylines (Two-pass: lines first, badges on top!)
+    # 3. Color-coded full-width 2D ground iso-distance curves (Two-pass: lines first, badges on top!)
     iso_map: dict[str, list[list[float]]] = roi_dict.get("iso_distance_polylines", {})
     highlight_set = {f"{int(d)}m" for d in cfg.geometry.qa_highlight_cutoffs_m}
     badge_specs: list[tuple[str, float, int, int, int, list[list[float]]]] = []
 
-    # Pass 1: draw all iso-distance polylines
+    # Pass 1: draw clean full-width 2D ground iso-distance polylines (zero vertical goalposts or dotted wings)
     for key, pts in iso_map.items():
         if len(pts) < 2:
             continue
@@ -198,19 +226,25 @@ def render_transparent_overlay_png(
 
         cb, cg, cr = _default_cutoff_color(dist_val, cfg)
         pts_np = np.round(np.asarray(pts, dtype=np.float64)).astype(np.int32).reshape((-1, 1, 2))
-        cv2.polylines(overlay, [pts_np], isClosed=False, color=(cb, cg, cr, 245), thickness=line_thick, lineType=cv2.LINE_AA)
+        cv2.polylines(
+            overlay,
+            [pts_np],
+            isClosed=False,
+            color=(cb, cg, cr, 248),
+            thickness=line_thick,
+            lineType=cv2.LINE_AA,
+        )
         badge_specs.append((key, dist_val, cb, cg, cr, pts))
 
-    # Pass 2: draw all badge pills on top of polylines so no 35m/45m line ever crosses a 25m badge
+    # Pass 2: draw all staggered anti-collision badge pills on top of polylines
     placed_boxes: list[tuple[int, int, int, int]] = []
     for key, dist_val, cb, cg, cr, pts in badge_specs:
         label_txt = key
         (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
 
         base_frac = _badge_u_fraction(dist_val)
-        # Try base column first, then nudge horizontally along polyline if any 2D pill-box intersects
         cand_fracs = [base_frac] + [
-            float(np.clip(base_frac + delta, 0.05, 0.92))
+            float(np.clip(base_frac + delta, 0.04, 0.96))
             for delta in (-0.12, 0.12, -0.24, 0.24, -0.36, 0.36, -0.48, 0.48)
         ]
         chosen_pos: tuple[int, int, tuple[int, int, int, int]] | None = None
@@ -222,6 +256,7 @@ def render_transparent_overlay_png(
             if not any(_boxes_overlap(rect, pb, pad=4) for pb in placed_boxes):
                 chosen_pos = (lx, ly, rect)
                 break
+
         if chosen_pos is None:
             idx_lbl = min(len(pts) - 1, max(0, int(round(base_frac * (len(pts) - 1)))))
             lx = int(np.clip(round(pts[idx_lbl][0]) - tw // 2, 6, max(6, W - tw - 12)))
@@ -288,7 +323,7 @@ def render_svg_overlay(
             f'stroke-dasharray="14,10" points="{pts_str}" />'
         )
 
-    # Iso-distance polylines (two-pass: all polylines first, then all text labels on top!)
+    # Clean full-width 2D ground iso-distance curves (two-pass: lines first, labels on top!)
     iso_map: dict[str, list[list[float]]] = roi_dict.get("iso_distance_polylines", {})
     highlight_set = {f"{int(d)}m" for d in cfg.geometry.qa_highlight_cutoffs_m}
     svg_labels: list[str] = []
@@ -455,7 +490,7 @@ def export_cvat_guides(
                     "z_order": "0",
                 },
             )
-        # Distance guide polylines (z_order=1)
+        # Clean full-width 2D ground distance guide polylines (z_order=1)
         for key, pts in entry.get("iso_distance_polylines", {}).items():
             if key not in highlight_keys or len(pts) < 2:
                 continue
@@ -636,7 +671,7 @@ _QA_HTML_TEMPLATE = Template(
         </div>
         <div class="img-box">
           <img src="data:image/jpeg;base64,{{ item.comp_b64 }}" alt="ROI Overlay" />
-          <div class="img-cap">Metric ROI Guides (9m–45m) + Ego Mask</div>
+          <div class="img-cap">3D Metric ROI Portals (5m–45m) + Ego Mask</div>
         </div>
       </div>
       <div class="metrics">

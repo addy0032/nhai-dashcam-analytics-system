@@ -40,6 +40,7 @@ from .geometry import (
     decode_coco_rle,
     encode_coco_rle,
     mask_to_polygons,
+    prune_floating_ego_mask_components,
 )
 from .image_calibrator import PreparedImageChunk, calibrate_prepared_images_chunk, prepare_images_cpu_chunk
 from .ocr_telemetry import sanitize_telemetry_csv_directory
@@ -567,6 +568,9 @@ def _regularize_session_heights_in_place(
             roi["iso_distance_polylines"] = iso_new
             if ud_scale_new is not None:
                 diag["unidepth_scale_factor"] = round(float(ud_scale_new), 4)
+            portal_reg = compute_corridor_seams_and_3d_portals(roi, wall_height_m=2.2)
+            roi["corridor_seams_u"] = portal_reg["corridor_seams_u"]
+            roi["guide_3d_polylines"] = portal_reg["guide_3d_polylines"]
 
             flags = roi.setdefault("flags", [])
             if is_fallback:
@@ -926,6 +930,7 @@ def _run_refresh_ego_masks_command(args: argparse.Namespace, cfg: PipelineConfig
                 hood_no_osd = enforce_hoodless_session_mask_guard(hood_no_osd)
                 if wc["method"] == "sam2_flow_shear":
                     wc["method"] = "sam2_corner_only" if np.any(hood_no_osd > 0) else "sam2_hoodless"
+            hood_no_osd = prune_floating_ego_mask_components(hood_no_osd, osd_boxes_xyxy=None)
             v_bonnet = _compute_contiguous_v_bonnet(hood_no_osd, osd_boxes_xyxy=roi.get("osd", {}).get("boxes_xyxy"))
             ego_full = _union_osd_full_from_roi(hood_no_osd, roi, cfg)
             ego_full_by_idx.append(ego_full)
@@ -1026,6 +1031,189 @@ def _run_refresh_ego_masks_command(args: argparse.Namespace, cfg: PipelineConfig
         Sam2EgoPool.release_all()
 
 
+def _run_refresh_guides_command(args: argparse.Namespace, cfg: PipelineConfig) -> int:
+    """Fast in-place JSON & full-width 2D iso-distance overlay refresh for calibrated video or image folders.
+
+    Zero OCR, GeoCalib, UniDepthV2, Lucas-Kanade, or SAM 2.1 re-runs:
+      1. Strips deprecated heuristic lateral keys (`corridor_seams_u`, `guide_3d_polylines`, `guide_wall_height_m`).
+      2. Purges disconnected non-bottom-touching floating `ego_vehicle_mask` blobs via
+         `prune_floating_ego_mask_components` (recomputing `rle`, `polygons`, `area_ratio`, `v_bonnet`).
+      3. Regenerates clean full-width `5m..45m` PNG/SVG/JPEG overlays, `roi_manifest.json`,
+         `cvat_guides.xml`, and `qa_report.html`.
+    """
+    out_dir = Path(args.output) if getattr(args, "output", None) else Path(args.input)
+    if not out_dir.is_dir():
+        raise FileNotFoundError(f"Output directory not found: {out_dir}")
+
+    diag_dir = out_dir / "diagnostics"
+    overlay_dir = out_dir / "overlays"
+    overlay_mode = getattr(args, "overlays", "all")
+
+    json_files = sorted(out_dir.glob("*_calibration.json"))
+    is_video_dir = True
+    if not json_files:
+        json_files = sorted(out_dir.glob("*_roi.json"))
+        is_video_dir = False
+
+    if args.limit and args.limit > 0:
+        json_files = json_files[: args.limit]
+    if not json_files:
+        logger.error("No *_calibration.json or *_roi.json files found in %s", out_dir)
+        return 1
+
+    records: list[dict[str, Any]] = []
+    sessions: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for idx, jf in enumerate(json_files):
+        roi = json.loads(jf.read_text(encoding="utf-8"))
+        suffix = "_calibration.json" if is_video_dir else "_roi.json"
+        stem = jf.name[: -len(suffix)] if jf.name.endswith(suffix) else jf.stem
+        skey = _parse_session_key(roi) if is_video_dir else ("images", "rfp_merged")
+        records.append({"json_path": jf, "stem": stem, "roi": roi, "session": skey})
+        sessions[skey].append(idx)
+
+    qa_selected: set[int] = set()
+    if is_video_dir:
+        n_sess = max(1, len(sessions))
+        per_sess_quota = max(4, MAX_QA_GALLERY_ITEMS // n_sess)
+        for skey, idxs in sorted(sessions.items()):
+            picks = np.linspace(0, len(idxs) - 1, min(len(idxs), per_sess_quota), dtype=int).tolist()
+            for pk in picks:
+                if len(qa_selected) < MAX_QA_GALLERY_ITEMS:
+                    qa_selected.add(idxs[pk])
+    else:
+        picks = np.linspace(0, len(records) - 1, min(len(records), MAX_QA_GALLERY_ITEMS), dtype=int).tolist()
+        qa_selected.update(picks)
+
+    def _process_one(idx: int) -> tuple[int, dict[str, Any], dict[str, Any] | None, bool]:
+        rec = records[idx]
+        roi = rec["roi"]
+        stem = rec["stem"]
+        W, H = int(roi["width"]), int(roi["height"])
+        src_p = Path(roi["source_path"])
+
+        # 1. Strip deprecated heuristic lateral seam & 3D goalpost keys
+        for dep_key in ("corridor_seams_u", "guide_3d_polylines", "guide_wall_height_m"):
+            roi.pop(dep_key, None)
+
+        is_qa = idx in qa_selected
+        should_render = (overlay_mode == "all") or (overlay_mode == "qa-only" and is_qa)
+
+        frame_bgr: np.ndarray | None = None
+        if should_render and src_p.exists():
+            if is_video_dir:
+                from .video_io import read_frame_burst
+
+                dur = float(roi.get("duration_s", 0.0))
+                t_rep = min(max(0.0, dur * 0.5), max(0.0, dur - 0.2)) if dur >= 1.0 else 0.0
+                fb = read_frame_burst(src_p, t_rep, num_frames=1)
+                frame_bgr = fb[0] if fb else None
+            else:
+                frame_bgr = cv2.imread(str(src_p), cv2.IMREAD_COLOR)
+            if frame_bgr is not None and frame_bgr.shape[:2] != (H, W):
+                frame_bgr = cv2.resize(frame_bgr, (W, H), interpolation=cv2.INTER_AREA)
+
+        # 2. Enforce strict bottom-border-touching connected-component rule on ego_vehicle_mask
+        ego_block = roi.get("ego_vehicle_mask", {})
+        if isinstance(ego_block, dict) and ego_block.get("rle", {}).get("counts"):
+            ego_m = decode_coco_rle(ego_block["rle"])
+            if ego_m.shape != (H, W):
+                ego_m = cv2.resize(ego_m, (W, H), interpolation=cv2.INTER_NEAREST)
+        else:
+            ego_m = np.zeros((H, W), dtype=np.uint8)
+
+        osd_boxes = roi.get("osd", {}).get("boxes_xyxy")
+        ego_clean = prune_floating_ego_mask_components(ego_m, osd_boxes_xyxy=osd_boxes, frame_bgr=frame_bgr)
+        ego_pruned = not np.array_equal(ego_clean, ego_m)
+        if ego_pruned:
+            # Subtract padded OSD boxes before recomputing bottom-contiguous v_bonnet
+            hood_only = ego_clean.copy()
+            if osd_boxes:
+                px = int(round(cfg.osd.mask_pad_x_norm * W)) + 2
+                py = int(round(cfg.osd.mask_pad_y_norm * H)) + 2
+                for bx1, by1, bx2, by2 in osd_boxes:
+                    hood_only[max(0, int(by1) - py) : min(H, int(by2) + py + 4), max(0, int(bx1) - px) : min(W, int(bx2) + px)] = 0
+            v_bon = _compute_contiguous_v_bonnet(hood_only, osd_boxes_xyxy=osd_boxes)
+            roi["v_bonnet"] = int(v_bon)
+            roi["v_bonnet_norm"] = round(float(v_bon / float(H)), 5)
+            roi["ego_vehicle_mask"] = {
+                "rle": encode_coco_rle(ego_clean),
+                "polygons": mask_to_polygons(ego_clean),
+                "area_ratio": round(float(np.mean(ego_clean > 0)), 5),
+            }
+
+        save_roi_json(roi, rec["json_path"])
+
+        qa_entry: dict[str, Any] | None = None
+        if should_render and frame_bgr is not None:
+            ov_png = render_transparent_overlay_png(
+                roi,
+                cfg,
+                output_path=overlay_dir / f"{stem}_overlay.png",
+                highlight_only=True,
+                ego_mask=ego_clean,
+            )
+            render_svg_overlay(roi, cfg, output_path=overlay_dir / f"{stem}_overlay.svg", highlight_only=True)
+            comp_bgr = render_composite_preview(
+                frame_bgr,
+                roi,
+                cfg,
+                output_path=diag_dir / f"{stem}_preview.jpg",
+                overlay_bgra=ov_png,
+                ego_mask=ego_clean,
+            )
+            if is_qa:
+                qa_entry = {
+                    "roi": roi,
+                    "orig_b64": encode_qa_jpeg_b64(frame_bgr),
+                    "comp_b64": encode_qa_jpeg_b64(comp_bgr),
+                    "title": roi.get("relative_path") or stem,
+                }
+        return idx, roi, qa_entry, ego_pruned
+
+    n_workers = 6 if not is_video_dir else 3
+    ordered_rois: list[dict[str, Any]] = [{} for _ in range(len(records))]
+    qa_items: list[dict[str, Any]] = []
+    pruned_count = 0
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for idx_done, roi_done, qa_done, was_pruned in tqdm(
+            pool.map(_process_one, range(len(records))),
+            total=len(records),
+            desc=f"Refreshing clean 2D guides ({'videos' if is_video_dir else 'images'})",
+        ):
+            ordered_rois[idx_done] = roi_done
+            if was_pruned:
+                pruned_count += 1
+            if qa_done is not None:
+                qa_items.append(qa_done)
+
+    prev_failed: list[dict[str, str]] = []
+    man_path = out_dir / "roi_manifest.json"
+    if man_path.exists():
+        try:
+            prev_failed = json.loads(man_path.read_text(encoding="utf-8")).get("failed_items", [])
+        except Exception:
+            prev_failed = []
+
+    save_roi_manifest(ordered_rois, man_path, failed_items=prev_failed)
+    export_cvat_guides(
+        ordered_rois,
+        cfg,
+        out_dir / "cvat_guides.xml",
+        task_name="nhai_video_roi_guides" if is_video_dir else "nhai_images_roi_guides",
+    )
+    if qa_items:
+        generate_qa_report_html(qa_items, out_dir / "qa_report.html")
+
+    logger.info(
+        "Refreshed clean 5m..45m guides across %d %s item(s) in %s (floating_ego_blobs_pruned=%d)",
+        len(ordered_rois),
+        "video" if is_video_dir else "image",
+        out_dir,
+        pruned_count,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nhai_roi_pipeline",
@@ -1091,6 +1279,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ref.add_argument("--limit", type=int, default=None, help="Optional max calibration JSONs to refresh")
 
+    p_gd = sub.add_parser(
+        "refresh-guides",
+        help="Fast in-place JSON cleanup, floating ego-blob pruning, and clean full-width 5m..45m guide refresh",
+    )
+    p_gd.add_argument("--input", required=True, help="Calibrated output directory (e.g. outputs/videos_full or outputs/rfp_merged_full)")
+    p_gd.add_argument("--output", default=None, help="Optional output directory override")
+    p_gd.add_argument(
+        "--overlays",
+        choices=["qa-only", "all", "none"],
+        default="all",
+        help="Diagnostic preview & overlay rendering mode (default: all)",
+    )
+    p_gd.add_argument("--limit", type=int, default=None, help="Optional max JSONs to refresh")
+
     return parser
 
 
@@ -1110,6 +1312,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_images_command(args, cfg)
     if args.command == "refresh-ego-masks":
         return _run_refresh_ego_masks_command(args, cfg)
+    if args.command == "refresh-guides":
+        return _run_refresh_guides_command(args, cfg)
     return 1
 
 

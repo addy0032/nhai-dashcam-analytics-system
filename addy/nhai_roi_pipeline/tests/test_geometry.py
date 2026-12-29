@@ -262,11 +262,12 @@ def test_nearfield_planar_consistency_and_distorted_ignore_horizon() -> None:
     }
     assert_nearfield_planar_consistency(roi_ok, tol_rel=0.08)
 
-    # Verify build_ignore_mask uses distorted horizon_polyline at left border (u=0)
-    ign = build_ignore_mask(roi_ok, z_max_m=20.0, horizon_margin_norm=0.015)
-    top_left_v = ign["distant_band_polygon"][0][1]
+    # Verify full-width flat-ground build_ignore_mask uses distorted horizon_polyline at left border (u=0)
+    ign_flat = build_ignore_mask(roi_ok, z_max_m=20.0, horizon_margin_norm=0.015)
+    top_left_v = ign_flat["distant_band_polygon"][0][1]
     expected_v_top = max(0.0, hor_poly[0][1] - 0.015 * H)
     assert math.isclose(top_left_v, expected_v_top, abs_tol=1.5)
+    assert len(ign_flat["distant_band_polygon"]) >= 8
 
     # Compress 9m/10m upward by 1.7x (old fy_ratio bug) -> MUST fail consistency assertion!
     v_h = geom.v_vp

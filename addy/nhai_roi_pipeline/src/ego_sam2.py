@@ -1012,7 +1012,9 @@ def compute_fast_flow_stack_for_ego(
         med_vy = np.median(vy_stack, axis=0)
         bgr_med_strip = np.median(np.stack([b[y0_hood:, :, :] for b in valid_bgrs], axis=0), axis=0).astype(np.uint8)
 
-        # Preserve strict dark opaque side A-pillars / top mounts (mean gray < 85.0)
+        # Preserve ONLY genuine full-height dark opaque windshield A-pillars (starting in upper
+        # windshield y <= 0.25*work_h and spanning >= 0.40*work_h) or dark centered top mirror mounts —
+        # NEVER lower-half dark untextured road asphalt (0000023 / 0000035) or top-corner pole shadows!
         static_thresh = 0.90 * w_scale
         raw_st = (np.mean(m_stack < static_thresh, axis=0) >= 0.78) & (np.mean(m_stack, axis=0) < 1.15 * static_thresh) & (np.std(g_stack, axis=0) < 18.0)
         g_mean = np.mean(g_stack, axis=0)
@@ -1020,15 +1022,28 @@ def compute_fast_flow_stack_for_ego(
         n_l, lbl, st, _ = cv2.connectedComponentsWithStats(st_u8, connectivity=8)
         max_side_w = int(round(0.14 * work_w))
         max_top_y = int(round(0.12 * work_h))
-        min_ph = max(24, int(round(0.10 * work_h)))
+        min_ph = max(48, int(round(0.40 * work_h)))
         for cid in range(1, n_l):
-            if int(st[cid, cv2.CC_STAT_AREA]) < 80:
+            if int(st[cid, cv2.CC_STAT_AREA]) < 120:
                 continue
             x, y, w, h = int(st[cid, cv2.CC_STAT_LEFT]), int(st[cid, cv2.CC_STAT_TOP]), int(st[cid, cv2.CC_STAT_WIDTH]), int(st[cid, cv2.CC_STAT_HEIGHT])
             comp = lbl == cid
-            if (x <= 2 or x + w >= work_w - 2) and w <= max_side_w and h >= min_ph and (y + h) >= int(0.55 * work_h) and float(np.mean(g_mean[comp])) < 85.0:
+            if (
+                (x <= 2 or x + w >= work_w - 2)
+                and y <= int(round(0.25 * work_h))
+                and w <= max_side_w
+                and h >= min_ph
+                and float(np.mean(g_mean[comp])) < 80.0
+            ):
                 dark_pillars[comp] = 1
-            elif y <= 2 and (y + h) <= max_top_y and w <= int(0.35 * work_w) and float(np.mean(g_mean[comp])) < 105.0:
+            elif (
+                y <= 2
+                and (y + h) <= max_top_y
+                and x >= int(round(0.30 * work_w))
+                and (x + w) <= int(round(0.70 * work_w))
+                and h >= int(round(0.035 * work_h))
+                and float(np.mean(g_mean[comp])) < 75.0
+            ):
                 dark_pillars[comp] = 1
 
         return {

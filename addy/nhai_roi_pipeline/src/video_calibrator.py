@@ -647,8 +647,7 @@ def prepare_video_cpu_stage(
                         hood_opaque_work[add_skirt] = 1
                         ego_work[add_skirt] = 1
 
-        # Pathway 2b (Strict dark opaque side A-pillars & top mirror mounts from raw_static ONLY):
-
+        # Pathway 2b (Strict full-height dark opaque windshield A-pillars & centered top mirror mounts ONLY):
         side_top_u8 = raw_static.astype(np.uint8)
         side_top_u8 = cv2.morphologyEx(
             side_top_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_cl, k_cl))
@@ -656,11 +655,11 @@ def prepare_video_cpu_stage(
         side_top_u8 = cv2.morphologyEx(
             side_top_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_op, k_op))
         )
-        min_pillar_h = max(24, int(round(0.10 * work_h)))
+        min_pillar_h = max(48, int(round(0.40 * work_h)))
         num_sl, s_labels, s_stats, _ = cv2.connectedComponentsWithStats(side_top_u8, connectivity=8)
         for cid in range(1, num_sl):
             area = int(s_stats[cid, cv2.CC_STAT_AREA])
-            if area < min_comp_area:
+            if area < max(120, min_comp_area):
                 continue
             x = int(s_stats[cid, cv2.CC_STAT_LEFT])
             y = int(s_stats[cid, cv2.CC_STAT_TOP])
@@ -673,17 +672,23 @@ def prepare_video_cpu_stage(
             comp = s_labels == cid
             if (
                 (touches_left or touches_right)
+                and y <= int(round(0.25 * work_h))
                 and w <= max_side_w
                 and h >= min_pillar_h
-                and (y + h) >= int(work_h * 0.55)
-                and float(np.mean(gray_mean[comp])) < 85.0
+                and float(np.mean(gray_mean[comp])) < 80.0
             ):
                 ego_work[comp] = 1
                 dark_pillars_work[comp] = 1
-            elif touches_top and (y + h) <= max_top_y and w <= int(work_w * 0.35):
-                if float(np.mean(gray_mean[comp])) < 105.0:
-                    ego_work[comp] = 1
-                    dark_pillars_work[comp] = 1
+            elif (
+                touches_top
+                and (y + h) <= max_top_y
+                and x >= int(round(0.30 * work_w))
+                and (x + w) <= int(round(0.70 * work_w))
+                and h >= int(round(0.035 * work_h))
+                and float(np.mean(gray_mean[comp])) < 75.0
+            ):
+                ego_work[comp] = 1
+                dark_pillars_work[comp] = 1
 
     ego_flow_full = (cv2.resize(ego_work, (meta.width, meta.height), interpolation=cv2.INTER_LINEAR) > 0).astype(np.uint8)
     hood_opaque_full = (
@@ -1745,6 +1750,12 @@ def finalize_video_gpu_stage(
         bot_m2f[: int(0.92 * meta.height), :] = 0
         if float(np.mean(bot_m2f > 0)) <= 0.015:
             ego_full = ((ego_full > 0) | (bot_m2f > 0)).astype(np.uint8)
+
+    from .geometry import prune_floating_ego_mask_components
+
+    ego_full = prune_floating_ego_mask_components(
+        ego_full, osd_boxes_xyxy=telemetry.osd_boxes_xyxy, frame_bgr=rep_frame_bgr
+    )
 
     # Contiguous bottom-anchored v_bonnet BEFORE adding bottom-left OSD strip
     v_bonnet = _compute_contiguous_v_bonnet(ego_full, osd_boxes_xyxy=telemetry.osd_boxes_xyxy)

@@ -61,7 +61,7 @@ class GeometryConfig:
         ]
     )
     qa_highlight_cutoffs_m: list[float] = field(
-        default_factory=lambda: [9, 10, 15, 20, 25, 35, 45]
+        default_factory=lambda: [5, 9, 10, 15, 20, 25, 35, 45]
     )
     polyline_num_points: int = 48
 
@@ -118,6 +118,7 @@ class ExportConfig:
     vp_color_bgr: tuple[int, int, int] = (255, 0, 255)
     cutoff_colors_bgr: dict[int, tuple[int, int, int]] = field(
         default_factory=lambda: {
+            5: (220, 255, 0),
             9: (0, 255, 128),
             10: (0, 230, 255),
             15: (0, 180, 255),

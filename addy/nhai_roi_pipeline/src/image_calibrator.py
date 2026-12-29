@@ -115,13 +115,18 @@ def calibrate_prepared_images_chunk(
     v_bonnets: list[int] = []
     heavy_occ_flags: list[bool] = []
 
+    from .geometry import prune_floating_ego_mask_components
+
     for img, osd, seg in zip(frames_bgr, osd_results, seg_results):
         H, W = img.shape[:2]
-        v_bonnets.append(_compute_contiguous_v_bonnet(seg.ego_vehicle_mask))
+        seg_ego_clean = prune_floating_ego_mask_components(
+            seg.ego_vehicle_mask, osd_boxes_xyxy=None, frame_bgr=img
+        )
+        v_bonnets.append(_compute_contiguous_v_bonnet(seg_ego_clean))
         osd_mask = osd.build_osd_mask(
             W, H, pad_x_norm=cfg.osd.mask_pad_x_norm, pad_y_norm=cfg.osd.mask_pad_y_norm
         )
-        ego_full = ((seg.ego_vehicle_mask > 0) | (osd_mask > 0)).astype(np.uint8)
+        ego_full = ((seg_ego_clean > 0) | (osd_mask > 0)).astype(np.uint8)
         road_clean = ((seg.road_surface_mask > 0) & (ego_full == 0)).astype(np.uint8)
         lane_clean = ((seg.lane_marking_mask > 0) & (ego_full == 0)).astype(np.uint8)
         ego_masks_full.append(ego_full)
@@ -453,7 +458,7 @@ def calibrate_prepared_images_chunk(
                 "lane_width_conf": lane_w_conf,
                 "unidepth_lambda_align": round(float(lambda_align), 4) if lambda_align is not None else None,
                 "midfield_curv_dev": round(float(curv_dev), 4) if curv_dev is not None else None,
-                "processing_time_s": round(float(per_img_time), 2),
+            "processing_time_s": round(float(per_img_time), 2),
             },
         }
         results.append((roi_dict, img_bgr))

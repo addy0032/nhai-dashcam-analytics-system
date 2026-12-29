@@ -689,10 +689,10 @@ def _filter_border_anchored_ego(
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
     kept = np.zeros((H, W), dtype=np.uint8)
-    bottom_band = int(round(H * 0.96))
+    bottom_band = H - 3
     min_allowed_y = int(round(H * (1.0 - max_bottom_frac)))
-    left_band = int(round(W * 0.03))
-    right_band = int(round(W * 0.97))
+    left_band = 3
+    right_band = W - 3
     min_area = max(40, int(round(0.0004 * H * W)))
 
     for cid in range(1, num_labels):
@@ -704,13 +704,18 @@ def _filter_border_anchored_ego(
         w = int(stats[cid, cv2.CC_STAT_WIDTH])
         h = int(stats[cid, cv2.CC_STAT_HEIGHT])
         touches_bottom = (y + h) >= bottom_band
-        touches_side_low = ((x <= left_band) or (x + w >= right_band)) and (y + h >= int(H * 0.65))
+        is_full_height_pillar = (
+            ((x <= left_band) or (x + w >= right_band))
+            and y <= int(round(0.25 * H))
+            and h >= int(round(0.40 * H))
+            and w <= int(W * max_side_frac)
+        )
         if touches_bottom:
             comp = labels == cid
             if y < min_allowed_y and w > int(W * max_side_frac):
                 comp[:min_allowed_y, :] = False
             kept[comp] = 1
-        elif touches_side_low and w <= int(W * max_side_frac):
+        elif is_full_height_pillar:
             kept[labels == cid] = 1
 
     return kept
