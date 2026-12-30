@@ -1,0 +1,48 @@
+# Module 2: NHAI 8.0m Sharpest-Frame Extractor, DINOv2 Deduplicator & 2.0km Geo-Block Splitter
+
+integration:
+  step_distance_m: 8.0
+  min_extract_speed_kmh: 5.0
+  max_speed_gap_interp_s: 3.0
+  max_frame_dt_s: 4.0
+
+sharp_decoder:
+  half_window_frames: 2          # Inspect [idx - 2 .. idx + 2] (+-67ms @ 30fps)
+  seek_gap_threshold_s: 0.85     # Smart inter-GOP keyframe skip across non-window HEVC GOPs
+  eval_width: 960                # Canonical luma width for ROI-masked Laplacian variance
+  vp_top_margin_norm: 0.05       # Evaluate y in [v_vp - 0.05*H : v_bonnet] outside ego_vehicle_mask
+  jpeg_quality: 92               # Clean unmodified 2560x1440 JPEG quality
+  num_decode_workers: 3          # Parallel multi-clip CPU PyAV decode workers feeding GPU DINOv2
+
+dinov2_dedup:
+  model_id: "facebook/dinov2-small"
+  device: "cuda"
+  use_fp16: true
+  batch_size: 32
+  embed_input_wh: [518, 294]     # Exact 14-px ViT patch multiples (37x14, 21x14) @ 16:9
+  vp_crop_top_margin_norm: 0.12  # Crop sky above v_vp - 0.12*H before DINOv2 embedding
+  rolling_window_k: 5            # Compare against last K=5 kept frames
+  max_window_distance_m: 40.0    # Within <= 40m driven distance
+  cosine_sim_threshold: 0.945    # Drop near-duplicate only if cos_sim > 0.945 AND entropy < p85
+  entropy_keep_percentile: 85.0  # Always keep high-entropy road/corridor anomaly frames (>= p85)
+  max_kept_gap_m: 24.0           # Hard maximum gap <= 24.0m (3 steps) between kept frames
+
+geoblock_splitter:
+  block_length_m: 2000.0         # 2.0 km connected spatial highway geo-blocks
+  buffer_gap_m: 150.0            # Strict >= 150m spatial buffer dropped at Train/Val & Train/Test transitions
+  rfp_overlap_radius_m: 500.0    # Lock video sub-blocks within 500m of rfp_merged GPS into Test
+  train_ratio: 0.80
+  val_ratio: 0.10
+  test_ratio: 0.10
+  random_seed: 42
+
+helium_seed:
+  num_train: 400
+  num_val: 80
+  helium_resolution: "native"    # Default native 2K (2560x1440 zero-copy); or explicit "WxH" e.g. "1024x576"
+  helium_wh: null
+  helium_jpeg_quality: 92
+  stretch_min_quotas:
+    2_pkg_iii_delhi_meerut_sr: 116
+    6_badarpur_elevated_mcw: 38
+    98_ramban_banihal_mcw: 70

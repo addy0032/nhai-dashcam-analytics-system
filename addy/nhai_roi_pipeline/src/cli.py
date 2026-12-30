@@ -568,9 +568,6 @@ def _regularize_session_heights_in_place(
             roi["iso_distance_polylines"] = iso_new
             if ud_scale_new is not None:
                 diag["unidepth_scale_factor"] = round(float(ud_scale_new), 4)
-            portal_reg = compute_corridor_seams_and_3d_portals(roi, wall_height_m=2.2)
-            roi["corridor_seams_u"] = portal_reg["corridor_seams_u"]
-            roi["guide_3d_polylines"] = portal_reg["guide_3d_polylines"]
 
             flags = roi.setdefault("flags", [])
             if is_fallback:

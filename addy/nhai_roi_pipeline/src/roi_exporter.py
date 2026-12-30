@@ -671,7 +671,7 @@ _QA_HTML_TEMPLATE = Template(
         </div>
         <div class="img-box">
           <img src="data:image/jpeg;base64,{{ item.comp_b64 }}" alt="ROI Overlay" />
-          <div class="img-cap">3D Metric ROI Portals (5m–45m) + Ego Mask</div>
+          <div class="img-cap">Metric ROI Guides (5m–45m) + Ego Mask</div>
         </div>
       </div>
       <div class="metrics">
