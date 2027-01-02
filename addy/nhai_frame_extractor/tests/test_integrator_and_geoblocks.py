@@ -432,7 +432,7 @@ def test_2km_geoblock_grouping_150m_buffer_and_rfp_merged_lock() -> None:
 
 
 def test_full_150_real_module1_clips_integration_and_zero_leakage_split() -> None:
-    """Fast (<1.5s) verification across all 150 real Module 1 video CSVs + 493 rfp_merged holdout JSONs."""
+    """Fast (<1.5s) verification across all 171 real Module 1 video CSVs (150 seed + 21 Faridabad-KMP) + 493 rfp_merged holdout JSONs."""
     m1_dir = Path(__file__).resolve().parents[2] / "nhai_roi_pipeline" / "outputs" / "videos_full"
     rfp_dir = Path(__file__).resolve().parents[2] / "nhai_roi_pipeline" / "outputs" / "rfp_merged_full"
     if not m1_dir.exists() or not rfp_dir.exists():
@@ -440,7 +440,7 @@ def test_full_150_real_module1_clips_integration_and_zero_leakage_split() -> Non
 
     cfg = load_extractor_config()
     clips = load_and_integrate_module1_videos(m1_dir, cfg=cfg)
-    assert len(clips) == 150
+    assert len(clips) == 171
 
     raw_rows = []
     for cl in clips:
@@ -893,7 +893,10 @@ def test_bowtie_topology_repair_dual_2k_masks_completeness_and_triage(tmp_path: 
     assert res["flag_counts"] == {
         "FAILED_HELIUM": 1,
         "SUSPECT_RE_WALL_AS_CC_BARRIER": 1,
-        "CHECK_UNDIVIDED_OPPOSITE_LANE": 1,
+        "UNEXPECTED_UNDIVIDED_OPPOSITE_LANE": 0,
+        "SUSPECT_OUTER_OR_SR_MEDIAN_BED": 0,
+        "SUSPECT_ISOLATED_SHORT_CC_BARRIER": 0,
+        "CHECK_MCW_FOOTPATH": 0,
         "CHECK_SR_DRAIN_OR_FOOTPATH": 1,
         "CHECK_DIVIDED_OPPOSITE_ROAD": 1,
     }

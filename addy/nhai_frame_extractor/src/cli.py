@@ -28,7 +28,14 @@ from tqdm import tqdm
 
 from .dinov2_dedup import DinoV2DedupPool, deduplicate_clip_candidates_in_memory
 from .geoblock_splitter import assign_spatial_geoblocks_and_splits, write_dataset_manifests_and_report
-from .helium_seed_tools import convert_helium_predictions_to_cvat, prepare_helium_seed_pack
+from .helium_seed_tools import (
+    HUMAN_LOCKED_38_INDICES,
+    compile_cvat_xml_to_training_pack,
+    convert_helium_predictions_to_cvat,
+    export_remaining_neon_images,
+    lock_cvat_edits_to_xml,
+    prepare_helium_seed_pack,
+)
 from .sharp_decoder import SharpCandidateFrame, decode_sharpest_trigger_frames
 from .telemetry_integrator import (
     ClipIntegrationResult,
@@ -433,6 +440,48 @@ def build_parser() -> argparse.ArgumentParser:
         default="flagged",
         help="Render native 2560x1440 & side-by-side 2K visual QA overlays (default: 'flagged')",
     )
+    p_cv.add_argument(
+        "--images-dir",
+        default=None,
+        help="Optional directory of native 2560x1440 source JPEGs for QA overlays",
+    )
+    p_cv.add_argument(
+        "--locked-cvat-xml",
+        default=None,
+        help="Optional locked CVAT 1.1 XML (e.g. human_locked_38_cvat.xml) whose frames override VLM predictions verbatim",
+    )
+    p_cv.add_argument(
+        "--only-predicted",
+        action="store_true",
+        help="Only export frames present in --predictions (and --locked-cvat-xml) instead of all 480 seed_manifest frames",
+    )
+
+    p_lk = sub.add_parser(
+        "lock-cvat-edits",
+        help="Extract manually edited frames with canonical z_order into human_locked_38_cvat.xml (+ optional remaining_442 export)",
+    )
+    p_lk.add_argument("--source-xml", nargs="+", required=True, help="One or more CVAT 1.1 XML files (later files override earlier)")
+    p_lk.add_argument("--output-xml", required=True, help="Destination locked CVAT 1.1 XML path")
+    p_lk.add_argument(
+        "--frame-indices",
+        nargs="*",
+        type=int,
+        default=None,
+        help="Optional list of CVAT frame indices to lock (defaults to the 38 canonical human-edited indices)",
+    )
+    p_lk.add_argument("--task-name", default="nhai_human_locked_38_corridor", help="Task name stored in XML metadata")
+    p_lk.add_argument("--seed-dir", default=None, help="Optional corridor_seed_480 dir to also export remaining non-locked images")
+    p_lk.add_argument("--remaining-dir", default=None, help="Optional output folder for remaining non-locked 2K images")
+
+    p_cmp = sub.add_parser(
+        "compile-cvat-xml",
+        help="Compile finalized CVAT 1.1 XML(s) into Teacher (1280x720) & Student (1024x576) training packs + .tar archive",
+    )
+    p_cmp.add_argument("--cvat-xml", nargs="+", required=True, help="One or more finalized CVAT 1.1 XML files")
+    p_cmp.add_argument("--dataset-dir", default="../datasets/nhai_8m_pool", help="Dataset pool or corridor_seed_480 directory")
+    p_cmp.add_argument("--output-dir", required=True, help="Output directory for Teacher/Student images, masks & class stats")
+    p_cmp.add_argument("--images-dir", default=None, help="Optional override directory containing native 2K source JPEGs")
+    p_cmp.add_argument("--tar-out", default=None, help="Optional output .tar path (defaults to <output-dir>.tar)")
 
     return parser
 
@@ -526,19 +575,71 @@ def main(argv: list[str] | None = None) -> int:
             mask_resolution=args.mask_resolution,
             export_dual_masks=(not args.single_mask),
             qa_overlays_mode=args.qa_overlays,
+            images_dir=args.images_dir,
+            locked_cvat_xml=args.locked_cvat_xml,
+            only_predicted=args.only_predicted,
         )
         logger.info(
-            "Converted %d frame(s) (valid=%d, failed=%d, mask_res=%s, %d semantic polygons, %d topology-repaired, "
+            "Converted %d frame(s) (valid=%d, failed=%d, locked=%d, mask_res=%s, %d semantic polygons, %d topology-repaired, "
             "%d Helium ignore_region replaced with SAM 2.1, flagged=%d) -> %s",
             res["frames_converted"],
             res["valid_helium_frames"],
             res["failed_helium_frames"],
+            res["locked_human_frames_preserved"],
             res["mask_resolution"],
             res["semantic_polygons_written"],
             res["topology_repaired_polygons"],
             res["helium_ignore_polygons_replaced_with_sam2"],
             res["flagged_review_frames"],
             res["cvat_xml_path"],
+        )
+        return 0
+
+    if args.command == "lock-cvat-edits":
+        fids = args.frame_indices if args.frame_indices else list(HUMAN_LOCKED_38_INDICES)
+        res = lock_cvat_edits_to_xml(
+            source_xml_paths=args.source_xml,
+            output_xml_path=args.output_xml,
+            frame_indices=fids,
+            task_name=args.task_name,
+        )
+        logger.info(
+            "Locked %d/%d CVAT frame(s) (%d canonical-z polygons) -> %s",
+            res["frames_locked"],
+            res["requested_frames"],
+            res["polygons_written"],
+            res["locked_xml_path"],
+        )
+        if args.seed_dir and args.remaining_dir:
+            exp = export_remaining_neon_images(
+                seed_dir=args.seed_dir,
+                output_dir=args.remaining_dir,
+                locked_frame_indices=fids,
+            )
+            logger.info(
+                "Exported %d remaining 2K image(s) (skipped %d locked of %d total) -> %s",
+                exp["remaining_exported"],
+                exp["locked_skipped"],
+                exp["total_seed_images"],
+                exp["output_dir"],
+            )
+        return 0
+
+    if args.command == "compile-cvat-xml":
+        res = compile_cvat_xml_to_training_pack(
+            cvat_xml_paths=args.cvat_xml,
+            dataset_dir=args.dataset_dir,
+            output_dir=args.output_dir,
+            images_dir=args.images_dir,
+            tar_out=args.tar_out,
+        )
+        logger.info(
+            "Compiled %d frame(s) (%d train + %d val) -> %s (tar: %s)",
+            res["frames_compiled"],
+            res["train_frames"],
+            res["val_frames"],
+            res["output_dir"],
+            res["tar_path"],
         )
         return 0
 

@@ -1,0 +1,94 @@
+Segment this FULL Indian National Highway / Service Road dashcam image (all the way to the vanishing point / horizon—NO distance cutoff) into clean, SOLID, CONTINUOUS, pixel-accurate semantic corridor polygons.
+
+======================================================================
+1. EXACT CANONICAL CLASS SCHEMA (12 LABELS — USE EXACT SPELLINGS ONLY)
+======================================================================
+1. `ego_carriageway`       (z=2)  – All paved asphalt/concrete driving lanes accessible on the ego road surface.
+2. `opposite_carriageway`  (z=2)  – Physically separated oncoming or parallel carriageway across a median/barrier ONLY.
+3. `shoulder_zone`         (z=3)  – Functional OUTER paved hard shoulder or flat earthen/granular roadside shoulder strip.
+4. `median_bed`            (z=3)  – Enclosed central median soil/turf/gravel bed bounded on BOTH sides between carriageways.
+5. `footpath_zone`         (z=4)  – Visibly PAVED raised concrete, tiled, or interlocking-paver pedestrian walkway deck.
+6. `drain_corridor`        (z=4)  – Open lined concrete/masonry roadside drain channel OR distinct removable RCC drain cover slabs.
+7. `kerb_corridor`         (z=5)  – Low concrete kerb stones (~0.15–0.35 m tall, painted or raw grey): front face + top shelf ONLY.
+8. `cc_barrier_corridor`   (z=6)  – Longitudinal low concrete crash barriers (~0.7–1.3 m tall ONLY: Jersey barriers, ~1 m parapets).
+9. `mbcb_corridor`         (z=6)  – Metal Beam Crash Barriers (ALL corrugated W-beam/Thrie-beam rails + posts down to kerb/ground).
+10. `pgr_corridor`         (z=6)  – Metal tubular/grille Pedestrian Guard Rails, median anti-jump fences, or tunnel multi-bar rails.
+11. `sky_background`       (z=8)  – Foreground dynamic cutouts ONLY (vehicles, riders, pedestrians, animals, temporary barricades).
+12. `ignore_region`        (z=10) – Ego vehicle bonnet/hood, dashboard/cloth, wipers, A-pillars, and bottom-left CP PLUS OSD text bar.
+
+NOTE ON UNLABELED BACKGROUND:
+- Do NOT draw polygons for sky, clouds, hills, buildings, trees, billboards, utility poles, tall retaining/RE walls, bridge piers, or off-RoW fields/shops—all unannotated canvas pixels automatically compile to `sky_background`.
+- ONLY emit `sky_background` polygons as foreground cutouts ON TOP OF corridor polygons for opaque vehicles, riders, pedestrians, animals, or temporary work-zone barricades.
+
+======================================================================
+2. STRICT CLASS DEFINITIONS & PIXEL-BOUNDARY DISAMBIGUATION RULES
+======================================================================
+
+A. CARRIAGEWAYS, ZERO-GAP UNDERLAP & PHYSICAL-SEPARATION RULE (`ego_carriageway` vs `opposite_carriageway`):
+- **CONNECTED UNDIVIDED TWO-WAY ROADS (HARD OVERRIDE):** Whenever oncoming and ego lanes share ONE continuous paved road surface with NO physical raised/vertical barrier between them (no raised median, no median kerb, no concrete barrier, no MBCB, no PGR fence—even if a painted centerline exists and oncoming traffic is visible, including hill roads, tunnels, and undivided service roads), label the ENTIRE paved carriageway as **`ego_carriageway`**. NEVER split an undivided road into `opposite_carriageway`.
+- **PHYSICALLY DIVIDED ROADS ONLY:** Emit `opposite_carriageway` ONLY for a physically separated carriageway across a raised median, kerb, or crash barrier, AND ONLY when unobstructed oncoming asphalt is clearly visible (> 8–10 units tall) BELOW or BESIDE/ABOVE any opaque barrier/PGR envelope (never peek through vertical PGR bars or MBCB post gaps!).
+- **SOLID WHITE EDGE-LINE RULE:** Trace `ego_carriageway` to INCLUDE the entire outer solid white edge line inside `ego_carriageway`. `shoulder_zone` begins immediately OUTSIDE the outer edge of that solid white line.
+- **ZERO-GAP Z-ORDER UNDERLAP RULE (ELIMINATES UNLABELED SEAM CRACKS!):** Whenever `ego_carriageway` (z=2) directly abuts a `kerb_corridor` (z=5) or `cc_barrier_corridor` (z=6) with no real shoulder between them, extend `ego_carriageway`'s lateral boundary 3–4 units SLIGHTLY UNDERNEATH the bottom toe of the kerb/barrier (never short of it!) so higher-z `kerb_corridor` / `cc_barrier_corridor` overwrites the seam cleanly with ZERO dark unlabeled asphalt cracks! Use 12–22 vertices along barrel-distorted foreground barrier/kerb bases so curves never chord-cut inside the road edge.
+- **KEEP ROAD FEATURES & AUXILIARY LANES INSIDE `ego_carriageway`:** Keep potholes, patches, puddles, concrete side gutters, rumble strips, zebra crossings, painted chevrons, wide paved merge/bus-bay lanes, and bitumen lanes behind temporary work-zone cones/barricades inside `ego_carriageway` (carve out the cones/barricades as `sky_background`).
+
+B. CONCRETE CRASH BARRIERS vs TALL RE WALLS & ISOLATED BLOCKS (`cc_barrier_corridor` — CRITICAL!):
+- **LONGITUDINAL CORRIDOR & HEIGHT TEST (~0.7 m – 1.3 m ONLY):** `cc_barrier_corridor` MUST be an elongated longitudinal crash-barrier wall (~0.7–1.3 m waist-to-chest height) running parallel along a carriageway or median edge (New Jersey median/edge barriers, ~1 m bridge/flyover parapets, or continuous ~1 m chevron concrete crash walls).
+- **STRICT EXCLUSIONS (LEAVE UNANNOTATED AS `sky_background`):**
+  1. NEVER label tall (> 1.5–2 m) vertical flyover Retaining Earth (RE) precast panel walls, tall hillside concrete/stone/masonry/gabion breast or retaining walls, tall underpass walls, bridge piers, tunnel arches, or building walls.
+  2. NEVER label isolated single blocks, retaining-wall corner buttresses/steps, transverse orange warning boards/signs, or chevron stripes painted onto the base of a tall hillside retaining wall as `cc_barrier_corridor`!
+  3. Stop the top edge strictly at the top concrete rim—NEVER include green plastic anti-glare vanes/paddles, signposts, or poles mounted on top.
+
+C. PIXEL-TIGHT KERBS vs EARTHEN STEPS (`kerb_corridor`):
+- `kerb_corridor` is strictly for manufactured concrete/stone kerb blocks (~0.15–0.35 m tall, painted black/yellow-and-white or raw grey concrete) along medians, outer road edges, traffic islands, footpath lips, underneath MBCB guardrails, and inside tunnels.
+- **EXACT TOP & BOTTOM RIM RULE:** Trace ONLY the vertical front face + narrow flat top concrete shelf of the kerb blocks!
+  - Next to a tall flyover RE wall, keep `kerb_corridor` strictly on the ~0.25 m painted kerb blocks at the toe—NEVER float the top edge up onto the vertical RE wall panels or onto dirt/bushes behind the kerb!
+  - NEVER label a sloped unpaved dirt/gravel embankment or natural soil step between split-level mountain roads as `kerb_corridor`!
+
+D. METAL BARRIERS, STACKED RAILINGS & NO OPEN-AIR EXTENSION (`mbcb_corridor`, `pgr_corridor`):
+- **FULL RAIL HEIGHT + OPAQUE ENVELOPE:**
+  - For `mbcb_corridor`: include ALL horizontal corrugated W-beam / Thrie-beam rails (including double-tier upper + lower steel rails!) and steel posts down to the kerb/ground, while excluding vertical green plastic anti-glare paddles mounted above the top steel rail.
+  - For `pgr_corridor`: fill as one opaque ribbon from base rail to top horizontal rail—STOP `pgr_corridor` at the exact physical end post where the metal fence terminates (NEVER extrapolate a PGR polygon across open air, gates, or empty shoulder beyond the last metal post!).
+  - Even when oncoming cars or asphalt are visible through the vertical bars of a `pgr_corridor` or `mbcb_corridor`, DO NOT emit `opposite_carriageway` or `median_bed` behind the fence/guardrail envelope.
+- **STACKED ASSET RULE:** Whenever a metal railing/fence sits on top of a concrete `cc_barrier_corridor` or `kerb_corridor`, label BOTH the lower concrete base and the upper `pgr_corridor`.
+
+E. OUTER SHOULDERS ONLY — NO GUTTER SLIVERS OR MEDIAN SHY STRIPS (`shoulder_zone`):
+- `shoulder_zone` is strictly for a genuine functional **OUTER roadside** paved hard shoulder (outside an outer solid white edge line, >= ~1.0 m wide) or a flat roadside earthen/granular shoulder strip (typically `1.0–2.5 m` wide immediately adjacent to the outer asphalt edge, including low weeds on that flat strip).
+- **THREE HARD `shoulder_zone` PROHIBITIONS:**
+  1. **NO MEDIAN-SIDE SHY STRIPS:** On a divided carriageway or service road, NEVER label the narrow `< 0.6 m` paved margin/gutter between the inner right white line and a median `cc_barrier_corridor` or median `kerb_corridor` as `shoulder_zone`—include narrow inner/median-side paved margins inside `ego_carriageway` flush to the barrier/kerb toe!
+  2. **NO NARROW CURB-GUTTER SLIVERS ON URBAN SERVICE ROADS:** On kerbed urban service roads with no outer white edge line, `ego_carriageway` runs all the way to the `kerb_corridor` toe—NEVER invent a thin yellow `shoulder_zone` ribbon inside the asphalt/concrete gutter in front of a kerb!
+  3. **TIGHT OFF-ROW CUTOFF (~2 m MAX ON COMMERCIAL APRONS):** Stop unpaved `shoulder_zone` tightly at `~1.5–2.0 m` outside the asphalt edge whenever the roadside opens into a restaurant/dhaba/shop parking apron, hospital forecourt, or wild embankment—NEVER flood wide commercial dirt yards as `shoulder_zone`.
+
+F. TRUE ENCLOSED CENTRAL MEDIAN BED ONLY (`median_bed`):
+- Emit `median_bed` ONLY for an actual raised soil, turf, or gravel plantation bed **physically enclosed between TWO parallel median barriers/kerbs** separating `ego_carriageway` and `opposite_carriageway`.
+- **CRITICAL PROHIBITION:** NEVER label a paved asphalt/concrete margin or concrete gutter sitting in front of or underneath a single `mbcb_corridor` / `cc_barrier_corridor` as `median_bed`! If there is only a kerb + single W-beam guardrail with asphalt in front of it (and no enclosed soil bed visible between two dividers), `median_bed` MUST NOT be emitted!
+- NEVER label outer roadside verges or wide unenclosed service-road tree/weed belts extending to the frame edge as `median_bed`.
+
+G. PAVED FOOTPATHS vs LINED/SLABBED DRAINS (`footpath_zone` vs `drain_corridor`):
+- **`footpath_zone` (VISIBLE PAVING REQUIRED):** Label ONLY when the raised surface behind a kerb is visibly PAVED with hard grey concrete slabs, tiles, or interlocking paver blocks. Between a highway kerb and a tall flyover RE wall, if the strip is brown dirt, loose gravel, mud, or weeds (not a hard paved concrete walkway), leave it UNANNOTATED as `sky_background`!
+- **`drain_corridor`:** Emit ONLY for (1) an open lined concrete/brick/stone longitudinal drain channel/trough, OR (2) a distinct row of removable precast RCC drain cover slabs with visible transverse slab joints, lifting slots, or missing-slab gaps.
+
+H. CONTINUOUS CORRIDOR & OCCLUSION-BRIDGING RULE:
+- Bridge continuous corridors (`ego_carriageway`, `shoulder_zone`, `kerb_corridor`, `footpath_zone`, `drain_corridor`, `cc_barrier_corridor`, `mbcb_corridor`, `pgr_corridor`) smoothly across damaged sections and behind foreground vehicles as ONE continuous polygon, carving out foreground vehicles on top with `sky_background`.
+
+I. PIXEL-TIGHT FOREGROUND CUTOUTS (`sky_background`) & `ignore_region`:
+- Trace `sky_background` cutouts tightly (`14–28` vertices for large foreground vehicles/trucks/riders) hugging actual tyres, bumpers, wheel arches, and mirrors without loose rectangular background halos! Ignore tiny `< 12`-unit vehicles at the vanishing point.
+- Emit `ignore_region` covering the bottom-left CP PLUS OSD bar and any visible ego vehicle bonnet/hood/cloth.
+
+======================================================================
+3. GEOMETRY, LAYERING & SELF-CHECK BEFORE OUTPUTTING
+======================================================================
+- **STRICTLY SIMPLE POLYGONS & CURVE DENSITY:** Zero self-intersections, zero bowties, zero `< 20°` spikes. Use **14–26 vertices** along curved/barrel-distorted foreground roads, kerbs, and barriers (`y > 550`) so polygon edges follow lens curvature within 2–3 units instead of straight-line chords!
+- **EMISSION ORDER:** `ego_carriageway` / `opposite_carriageway` → `shoulder_zone` / `median_bed` → `footpath_zone` / `drain_corridor` → `kerb_corridor` → `cc_barrier_corridor` / `mbcb_corridor` / `pgr_corridor` → `sky_background` (cutouts) → `ignore_region`.
+- **FINAL VERIFICATION CHECKLIST:**
+  1. No tall (> 1.5 m) RE/retaining walls AND no isolated blocks/buttresses/boards labeled `cc_barrier_corridor`?
+  2. Undivided road = 100% `ego_carriageway` (zero `opposite_carriageway`)?
+  3. Zero dark unlabeled cracks between `ego_carriageway` and kerbs/barriers (`ego_carriageway` tucks 3–4 units under kerb/barrier toes, and no fake `shoulder_zone` gutter slivers on kerbed service roads or median sides)?
+  4. `median_bed` is a real enclosed soil/turf bed between two dividers (never paved asphalt in front of a guardrail), and `footpath_zone` is visibly paved concrete/pavers (never brown dirt next to an RE wall)?
+  5. `kerb_corridor` hugs ONLY the ~0.25 m concrete kerb face + top shelf (not floating onto RE walls or dirt embankments), `mbcb_corridor` covers full rail height, and `pgr_corridor` stops at the last physical fence post?
+
+======================================================================
+4. OUTPUT FORMAT
+======================================================================
+Output ONLY a single valid JSON array of objects (no prose before or after):
+[{"label": "<exact_class>", "polygon": [[y0, x0], [y1, x1], ...]}]
+where coordinates are integers normalized 0..1000 (0 = top/left, 1000 = bottom/right).

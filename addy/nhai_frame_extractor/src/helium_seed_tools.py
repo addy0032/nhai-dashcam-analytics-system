@@ -27,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import tarfile
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -138,9 +139,25 @@ GUIDE_HIGHLIGHT_COLORS_HEX: dict[int, str] = {
 TRIAGE_FLAG_ORDER: tuple[str, ...] = (
     "FAILED_HELIUM",
     "SUSPECT_RE_WALL_AS_CC_BARRIER",
-    "CHECK_UNDIVIDED_OPPOSITE_LANE",
+    "UNEXPECTED_UNDIVIDED_OPPOSITE_LANE",
+    "SUSPECT_OUTER_OR_SR_MEDIAN_BED",
+    "SUSPECT_ISOLATED_SHORT_CC_BARRIER",
+    "CHECK_MCW_FOOTPATH",
     "CHECK_SR_DRAIN_OR_FOOTPATH",
     "CHECK_DIVIDED_OPPOSITE_ROAD",
+)
+
+RURAL_EXPRESSWAY_MCW_PREFIXES: tuple[str, ...] = (
+    "41_delhi_vadodara_mcw",
+    "1_pkg_ii",
+    "3_pkg_iv",
+    "98_ramban",
+)
+
+HUMAN_LOCKED_38_INDICES: tuple[int, ...] = (
+    0, 20, 29, 30, 32, 33, 34, 35, 79, 141, 150, 166, 205, 206, 244, 284, 287,
+    316, 326, 328, 329, 330, 363, 368, 406, 426, 430, 432, 433, 437, 442, 446,
+    456, 457, 459, 460, 466, 467,
 )
 
 
@@ -1045,6 +1062,81 @@ def convert_helium_yx1000_to_pixel_xy(
     return pts_xy
 
 
+def filter_ego_block_for_stretch(
+    ego_block: dict[str, Any],
+    stretch_id: str,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    """Clean calibrated `ego_vehicle_mask`: drop Ramban corner squiggles & seal hollow bottom-right slits."""
+    W, H = int(width), int(height)
+    frame_area = float(max(1, W * H))
+    raw_polys = ego_block.get("polygons", [])
+    if not raw_polys:
+        return ego_block
+
+    kept_polys: list[list[list[float]]] = []
+    modified = False
+
+    for poly in raw_polys:
+        if len(poly) < 3:
+            continue
+        arr = np.asarray(poly, dtype=np.float64)
+        x_min = float(arr[:, 0].min())
+        y_min = float(arr[:, 1].min())
+        y_max = float(arr[:, 1].max())
+        area = abs(float(cv2.contourArea(arr.astype(np.float32))))
+
+        # 1. On hoodless Ramban mountain clips, drop disconnected bottom-right non-OSD corner squiggles
+        if stretch_id == "98_ramban_banihal_mcw" and x_min >= 0.58 * W and y_min >= 0.88 * H and (area / frame_area) < 0.025:
+            modified = True
+            continue
+
+        # 2. On any kept bottom-right corner cowl component (e.g. Badarpur 0000018), close hollow slits
+        #    via 9x9 MORPH_CLOSE + bottom-connected external contour fill!
+        if x_min >= 0.65 * W and y_max >= 0.85 * H:
+            canvas = np.zeros((H, W), dtype=np.uint8)
+            pts_i32 = np.round(arr).astype(np.int32)
+            pts_i32[:, 0] = np.clip(pts_i32[:, 0], 0, W - 1)
+            pts_i32[:, 1] = np.clip(pts_i32[:, 1], 0, H - 1)
+            cv2.fillPoly(canvas, [pts_i32], 255)
+
+            kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            closed = cv2.morphologyEx(canvas, cv2.MORPH_CLOSE, kern)
+
+            # Bottom-connected fill: for every column touched by the corner cowl, fill down to H-1 so
+            # horizontal/concave slits opening toward the bottom edge are 100% sealed!
+            ys_c, xs_c = np.nonzero(closed)
+            if len(xs_c) > 0:
+                for xc in np.unique(xs_c):
+                    yt = int(ys_c[xs_c == xc].min())
+                    closed[yt:H, int(xc)] = 255
+
+            contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            filled_polys: list[list[list[float]]] = []
+            for cnt in contours:
+                if float(cv2.contourArea(cnt)) < 40.0:
+                    continue
+                approx = cv2.approxPolyDP(cnt, 2.5, True).reshape(-1, 2).astype(float).tolist()
+                if len(approx) >= 3:
+                    filled_polys.append([[round(float(p[0]), 2), round(float(p[1]), 2)] for p in approx])
+            if filled_polys:
+                kept_polys.extend(filled_polys)
+                modified = True
+                continue
+
+        kept_polys.append(poly)
+
+    if not modified:
+        return ego_block
+
+    # Clear RLE so rasterization and overlays use the cleaned, slit-free polygons!
+    cleaned = dict(ego_block)
+    cleaned["polygons"] = kept_polys
+    cleaned["rle"] = {}
+    return cleaned
+
+
 def evaluate_frame_cvat_triage(
     status_str: str,
     layered_polys: list[tuple[int, int, str, list[list[float]]]],
@@ -1052,13 +1144,16 @@ def evaluate_frame_cvat_triage(
     carriageway_type: str,
     v_vp_px: float,
     height_px: int,
+    width_px: int = 2560,
 ) -> list[str]:
-    """Evaluate all 5 automated CVAT human-review triage rules for a converted frame."""
+    """Evaluate all automated CVAT human-review triage rules for a converted frame."""
     if status_str.upper() != "OK" or len(layered_polys) == 0:
         return ["FAILED_HELIUM"]
 
-    H = float(height_px)
+    W = float(max(1, width_px))
+    H = float(max(1, height_px))
     present_labels = {canon for _z, _tid, canon, _pts in layered_polys}
+    is_sr = carriageway_type.upper() == "SR" or "_sr" in stretch_id.lower()
     flags: list[str] = []
 
     # 1. Tall vertical flyover retaining (RE) wall mislabeled as ~1 m `cc_barrier_corridor`
@@ -1070,15 +1165,41 @@ def evaluate_frame_cvat_triage(
                 flags.append("SUSPECT_RE_WALL_AS_CC_BARRIER")
                 break
 
-    # 2. Undivided mountain stretch missing `opposite_carriageway` split
-    if (
-        stretch_id == "98_ramban_banihal_mcw"
-        and "ego_carriageway" in present_labels
-        and "opposite_carriageway" not in present_labels
-    ):
-        flags.append("CHECK_UNDIVIDED_OPPOSITE_LANE")
+    # 2. Undivided Ramban mountain stretch unexpectedly emitting `opposite_carriageway`
+    if stretch_id == "98_ramban_banihal_mcw" and "opposite_carriageway" in present_labels:
+        flags.append("UNEXPECTED_UNDIVIDED_OPPOSITE_LANE")
 
-    # 3. Urban service road missing both `drain_corridor` and `footpath_zone`
+    # 3. `median_bed` emitted on a Service Road OR on an outer left verge (unenclosed verge)
+    if "median_bed" in present_labels:
+        suspect_median = is_sr
+        if not suspect_median:
+            for _z, _tid, canon, pts_xy in layered_polys:
+                if canon == "median_bed" and pts_xy:
+                    xs = [p[0] for p in pts_xy]
+                    if min(xs) <= 0.02 * W and max(xs) <= 0.55 * W:
+                        suspect_median = True
+                        break
+        if suspect_median:
+            flags.append("SUSPECT_OUTER_OR_SR_MEDIAN_BED")
+
+    # 4. Compact isolated short `cc_barrier_corridor` box (< 0.14*W wide & non-elongated, e.g. sign or corner buttress)
+    for _z, _tid, canon, pts_xy in layered_polys:
+        if canon == "cc_barrier_corridor" and pts_xy:
+            xs = [p[0] for p in pts_xy]
+            ys = [p[1] for p in pts_xy]
+            bw = max(xs) - min(xs)
+            bh = max(1.0, max(ys) - min(ys))
+            if bw < 0.14 * W and (bw / bh) < 2.2:
+                flags.append("SUSPECT_ISOLATED_SHORT_CC_BARRIER")
+                break
+
+    # 5. `footpath_zone` emitted on rural/expressway MCW stretches (quick 2 s check for unpaved dirt ledges)
+    if "footpath_zone" in present_labels and any(
+        stretch_id.lower().startswith(pref) for pref in RURAL_EXPRESSWAY_MCW_PREFIXES
+    ):
+        flags.append("CHECK_MCW_FOOTPATH")
+
+    # 6. Urban service road missing both `drain_corridor` and `footpath_zone`
     if (
         stretch_id == "2_pkg_iii_delhi_meerut_sr"
         and "drain_corridor" not in present_labels
@@ -1086,7 +1207,7 @@ def evaluate_frame_cvat_triage(
     ):
         flags.append("CHECK_SR_DRAIN_OR_FOOTPATH")
 
-    # 4. Divided MCW with median barrier/bed where `opposite_carriageway` is absent
+    # 7. Divided MCW with median barrier/bed where `opposite_carriageway` is absent
     if (
         carriageway_type.upper() == "MCW"
         and stretch_id != "98_ramban_banihal_mcw"
@@ -1102,13 +1223,17 @@ def _triage_priority_and_hint(flags: list[str]) -> tuple[int, str, str]:
     if not flags:
         return 9, "CLEAN", "Auto-verified; no high-risk structural anomalies flagged."
     if "FAILED_HELIUM" in flags:
-        return 0, "P0_CRITICAL", "Helium API failed (0 semantic polygons). SAM 2.1 ignore_region is preloaded; draw corridor polygons from scratch."
+        return 0, "P0_CRITICAL", "VLM returned 0 semantic polygons. SAM 2.1 ignore_region is preloaded; draw corridor polygons from scratch."
     if "SUSPECT_RE_WALL_AS_CC_BARRIER" in flags:
         return 1, "P1_HIGH", "Tall flyover RE wall (>0.32*H rising above v_vp-0.14*H) labeled cc_barrier_corridor: select wall polygon & press Del (reverts to sky_background) or trim down to ~1m barrier."
-    if "CHECK_UNDIVIDED_OPPOSITE_LANE" in flags and "CHECK_SR_DRAIN_OR_FOOTPATH" in flags:
-        return 2, "P2_MEDIUM", "Check undivided oncoming lane split & roadside drain/footpath."
-    if "CHECK_UNDIVIDED_OPPOSITE_LANE" in flags:
-        return 2, "P2_MEDIUM", "Undivided Ramban hill road has 0 opposite_carriageway: if oncoming right lane is visible, split ego_carriageway along centerline."
+    if "UNEXPECTED_UNDIVIDED_OPPOSITE_LANE" in flags:
+        return 1, "P1_HIGH", "Undivided 98_ramban_banihal_mcw frame emitted opposite_carriageway: merge into ego_carriageway unless physically separated by a real barrier/median."
+    if "SUSPECT_OUTER_OR_SR_MEDIAN_BED" in flags:
+        return 1, "P1_HIGH", "median_bed on a service road or outer left verge: delete unenclosed tree/weed buffer to sky_background or relabel earthen verge as shoulder_zone."
+    if "SUSPECT_ISOLATED_SHORT_CC_BARRIER" in flags:
+        return 2, "P2_MEDIUM", "Compact short cc_barrier_corridor box (<0.14*W wide): check if roadside sign/corner buttress should be deleted or kept."
+    if "CHECK_MCW_FOOTPATH" in flags:
+        return 2, "P2_MEDIUM", "footpath_zone emitted on rural/expressway MCW: verify raised paved walkway vs unpaved dirt ledge (delete dirt ledge to sky_background)."
     if "CHECK_SR_DRAIN_OR_FOOTPATH" in flags:
         return 2, "P2_MEDIUM", "Delhi-Meerut Service Road has 0 drain_corridor & 0 footpath_zone: inspect left/right roadside edge for RCC covered/open drain or raised footpath."
     return 3, "P3_LOW", "Divided MCW has barrier/median but 0 opposite_carriageway: add opposite_carriageway only if oncoming asphalt is clearly visible over median barrier."
@@ -1189,15 +1314,34 @@ def _render_2k_qa_overlay_and_sbs(
     blended = cv2.addWeighted(raw_bgr, 0.54, color_layer, 0.46, 0.0)
     overlay[paint_mask] = blended[paint_mask]
 
-    # Draw crisp vector polygon outlines & draggable vertex dots at native 2K
-    for _z_ord, train_id, canon, pts_xy in layered_polys:
+    # Draw lower-z corridor outlines first, then keep foreground `sky_background` (z=8) vehicle cutouts
+    # visually clean on top (so occluded kerb/barrier wireframes never paint yellow/orange bars across cars!)
+    fg_cutout_polys = [(z, tid, c, pts) for z, tid, c, pts in layered_polys if c == "sky_background" and z >= 8]
+    corridor_polys = [(z, tid, c, pts) for z, tid, c, pts in layered_polys if not (c == "sky_background" and z >= 8)]
+
+    for _z_ord, train_id, _canon, pts_xy in corridor_polys:
         bgr_c = CORRIDOR_ID_TO_BGR.get(train_id, (200, 200, 200))
         cnt = np.round(np.asarray(pts_xy, dtype=np.float64)).astype(np.int32).reshape((-1, 1, 2))
-        thickness = 2 if canon == "sky_background" else 3
-        cv2.polylines(overlay, [cnt], isClosed=True, color=bgr_c, thickness=thickness, lineType=cv2.LINE_AA)
+        cv2.polylines(overlay, [cnt], isClosed=True, color=bgr_c, thickness=3, lineType=cv2.LINE_AA)
         for pt_v in cnt.reshape(-1, 2):
             cv2.circle(overlay, (int(pt_v[0]), int(pt_v[1])), 4, (255, 255, 255), -1, lineType=cv2.LINE_AA)
             cv2.circle(overlay, (int(pt_v[0]), int(pt_v[1])), 3, bgr_c, -1, lineType=cv2.LINE_AA)
+
+    if fg_cutout_polys:
+        cut_mask = np.zeros((H, W), dtype=np.uint8)
+        for _z_ord, _tid, _canon, pts_xy in fg_cutout_polys:
+            cnt = np.round(np.asarray(pts_xy, dtype=np.float64)).astype(np.int32).reshape((-1, 1, 2))
+            cv2.fillPoly(cut_mask, [cnt], 255)
+        # Restore crisp un-tinted vehicle pixels inside foreground cutouts (outside ego_mask)
+        restore = (cut_mask > 0) & (~ego_sel)
+        overlay[restore] = raw_bgr[restore]
+        for _z_ord, train_id, _canon, pts_xy in fg_cutout_polys:
+            bgr_c = CORRIDOR_ID_TO_BGR.get(train_id, (139, 116, 100))
+            cnt = np.round(np.asarray(pts_xy, dtype=np.float64)).astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(overlay, [cnt], isClosed=True, color=bgr_c, thickness=2, lineType=cv2.LINE_AA)
+            for pt_v in cnt.reshape(-1, 2):
+                cv2.circle(overlay, (int(pt_v[0]), int(pt_v[1])), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+                cv2.circle(overlay, (int(pt_v[0]), int(pt_v[1])), 2, bgr_c, -1, lineType=cv2.LINE_AA)
 
     for e_poly in ego_polys:
         if len(e_poly) >= 3:
@@ -1284,9 +1428,12 @@ def _write_cvat_cleanup_guide_md(
         "",
         "| Priority | Triage Flag | Frame Count | Fast CVAT Fix Action |",
         "| :--- | :--- | ---: | :--- |",
-        f"| `P0_CRITICAL` | `FAILED_HELIUM` | `{flag_counts.get('FAILED_HELIUM', 0)}` | Helium API returned 0 polygons (`SAM 2.1` `ignore_region` is preloaded). Draw corridor polygons from scratch (~90 s). |",
+        f"| `P0_CRITICAL` | `FAILED_HELIUM` | `{flag_counts.get('FAILED_HELIUM', 0)}` | VLM returned 0 polygons (`SAM 2.1` `ignore_region` is preloaded). Draw corridor polygons from scratch (~90 s). |",
         f"| `P1_HIGH` | `SUSPECT_RE_WALL_AS_CC_BARRIER` | `{flag_counts.get('SUSPECT_RE_WALL_AS_CC_BARRIER', 0)}` | Tall vertical flyover RE wall (`> 0.32*H` rising above `v_vp - 0.14*H`) mislabeled as `cc_barrier_corridor`. Click wall polygon & press **`Del`** (reverts to `sky_background`) or trim top down to ~1 m crash barrier (~10 s). |",
-        f"| `P2_MEDIUM` | `CHECK_UNDIVIDED_OPPOSITE_LANE` | `{flag_counts.get('CHECK_UNDIVIDED_OPPOSITE_LANE', 0)}` | `98_ramban_banihal_mcw` undivided hill road has `0` `opposite_carriageway`. Split oncoming right lane into `opposite_carriageway` if visible. |",
+        f"| `P1_HIGH` | `UNEXPECTED_UNDIVIDED_OPPOSITE_LANE` | `{flag_counts.get('UNEXPECTED_UNDIVIDED_OPPOSITE_LANE', 0)}` | Undivided `98_ramban_banihal_mcw` hill road emitted `opposite_carriageway`. Merge into `ego_carriageway` unless physically divided. |",
+        f"| `P1_HIGH` | `SUSPECT_OUTER_OR_SR_MEDIAN_BED` | `{flag_counts.get('SUSPECT_OUTER_OR_SR_MEDIAN_BED', 0)}` | `median_bed` on a service road or outer left verge. Delete unenclosed tree/weed buffer to `sky_background` or relabel earthen verge as `shoulder_zone`. |",
+        f"| `P2_MEDIUM` | `SUSPECT_ISOLATED_SHORT_CC_BARRIER` | `{flag_counts.get('SUSPECT_ISOLATED_SHORT_CC_BARRIER', 0)}` | Compact isolated `cc_barrier_corridor` box (`< 0.14*W` wide). Verify whether roadside sign/buttress belongs to `cc_barrier_corridor`. |",
+        f"| `P2_MEDIUM` | `CHECK_MCW_FOOTPATH` | `{flag_counts.get('CHECK_MCW_FOOTPATH', 0)}` | `footpath_zone` emitted on rural/expressway MCW stretch. Quick 2 s check for raised paved walkway vs unpaved dirt ledge. |",
         f"| `P2_MEDIUM` | `CHECK_SR_DRAIN_OR_FOOTPATH` | `{flag_counts.get('CHECK_SR_DRAIN_OR_FOOTPATH', 0)}` | `2_pkg_iii_delhi_meerut_sr` service road has `0` `drain_corridor` & `0` `footpath_zone`. Add roadside RCC drain or raised footpath if present. |",
         f"| `P3_LOW` | `CHECK_DIVIDED_OPPOSITE_ROAD` | `{flag_counts.get('CHECK_DIVIDED_OPPOSITE_ROAD', 0)}` | Divided `MCW` has median/barrier without `opposite_carriageway`. Add `opposite_carriageway` only if oncoming asphalt is visible over the barrier (~2 s glance). |",
         "",
@@ -1321,11 +1468,16 @@ def convert_helium_predictions_to_cvat(
     mask_resolution: str | tuple[int, int] | None = None,
     export_dual_masks: bool = True,
     qa_overlays_mode: str = "flagged",
+    images_dir: Path | str | None = None,
+    locked_cvat_xml: Path | str | None = None,
+    only_predicted: bool = False,
 ) -> dict[str, Any]:
-    """Convert `gemini-4-helium` `[y, x]` (`0..1000`) polygons into Native-2K CVAT 1.1 XML, Dual Masks & QA Triage Pack."""
+    """Convert VLM `[y, x]` (`0..1000`) polygons into Native-2K CVAT 1.1 XML, Dual Masks & QA Triage Pack."""
     ddir = Path(dataset_dir)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    explicit_img_dir = Path(images_dir) if images_dir is not None else None
+    locked_by_fid = load_locked_cvat_xml(locked_cvat_xml) if locked_cvat_xml is not None else {}
 
     preds_by_frame = _load_helium_predictions_input(predictions_path)
 
@@ -1351,7 +1503,9 @@ def convert_helium_predictions_to_cvat(
     # Determine canonical `<image>` order:
     # When converting a seed folder (`seed_manifest.jsonl` present), include ALL 480 seed frames
     # ordered identically to `sorted(images_2k/*.jpg)` so `<image id="0..479">` matches CVAT UI!
-    if has_seed_manifest:
+    if only_predicted:
+        ordered_fids = sorted(set(preds_by_frame.keys()) | set(locked_by_fid.keys()), key=lambda fid: f"{fid}.jpg")
+    elif has_seed_manifest:
         img2k_dir = ddir / "images_2k"
         if img2k_dir.is_dir():
             img2k_stems = [p.stem for p in sorted(img2k_dir.glob("*.jpg"), key=lambda p: p.name)]
@@ -1384,9 +1538,16 @@ def convert_helium_predictions_to_cvat(
         raise KeyError(f"Could not locate parent clip calibration JSON for frame '{fid}' in {pool_root}")
 
     def _resolve_src_2k_image(fid: str) -> Path | None:
+        if explicit_img_dir is not None:
+            cand_ex = explicit_img_dir / f"{fid}.jpg"
+            if cand_ex.exists():
+                return cand_ex
         p_seed_2k = ddir / "images_2k" / f"{fid}.jpg"
         if p_seed_2k.exists():
             return p_seed_2k
+        p_seed480 = pool_root / "corridor_seed_480" / "images_2k" / f"{fid}.jpg"
+        if p_seed480.exists():
+            return p_seed480
         rel_img = frame_meta.get(fid, {}).get("image_rel_path")
         if rel_img:
             for base in (ddir, pool_root):
@@ -1446,6 +1607,7 @@ def convert_helium_predictions_to_cvat(
     repaired_polygons_count = 0
     repaired_frames_count = 0
     failed_frames_count = 0
+    locked_frames_preserved = 0
     flag_counts: Counter[str] = Counter()
     triage_rows: list[dict[str, Any]] = []
 
@@ -1479,51 +1641,61 @@ def convert_helium_predictions_to_cvat(
         # `(z_order, orig_idx, train_id, canon_label, pts_xy)`
         staged_polys: list[tuple[int, int, int, str, list[list[float]]]] = []
         frame_repaired_polys = 0
+        is_locked_frame = fid in locked_by_fid
 
-        if status_str.upper() == "OK":
-            for orig_idx, item in enumerate(raw_polys):
-                raw_lbl = str(item.get("label") or item.get("class") or "")
-                canon = normalize_corridor_label(raw_lbl)
-                if canon is None:
-                    logger.warning("Skipping unknown Helium label '%s' on %s", raw_lbl, fid)
-                    continue
-                if canon == "ignore_region":
-                    dropped_helium_ignore += 1
-                    continue
+        if is_locked_frame:
+            locked_frames_preserved += 1
+            status_str = "OK"
+            layered_polys = list(locked_by_fid[fid])
+        else:
+            if status_str.upper() == "OK":
+                for orig_idx, item in enumerate(raw_polys):
+                    raw_lbl = str(item.get("label") or item.get("class") or "")
+                    canon = normalize_corridor_label(raw_lbl)
+                    if canon is None:
+                        logger.warning("Skipping unknown Helium label '%s' on %s", raw_lbl, fid)
+                        continue
+                    if canon == "ignore_region":
+                        dropped_helium_ignore += 1
+                        continue
 
-                raw_pts = item.get("polygon") or item.get("points") or []
-                pts_xy_raw = convert_helium_yx1000_to_pixel_xy(raw_pts, W, H)
-                if len(pts_xy_raw) < 3:
-                    continue
+                    raw_pts = item.get("polygon") or item.get("points") or []
+                    pts_xy_raw = convert_helium_yx1000_to_pixel_xy(raw_pts, W, H)
+                    if len(pts_xy_raw) < 3:
+                        continue
 
-                clean_parts, was_repaired = repair_polygon_topology_2k(pts_xy_raw, width=W, height=H, approx_eps_px=2.0)
-                if was_repaired:
-                    repaired_polygons_count += 1
-                    frame_repaired_polys += 1
+                    clean_parts, was_repaired = repair_polygon_topology_2k(pts_xy_raw, width=W, height=H, approx_eps_px=2.0)
+                    if was_repaired:
+                        repaired_polygons_count += 1
+                        frame_repaired_polys += 1
 
-                train_id, _, _, base_z = CORRIDOR_NAME_TO_SPEC[canon]
-                for pts_xy in clean_parts:
-                    if canon == "sky_background":
-                        xs = [p[0] for p in pts_xy]
-                        ys = [p[1] for p in pts_xy]
-                        is_full_sky_backdrop = (
-                            min(ys) <= 0.02 * H
-                            and (max(xs) - min(xs)) >= 0.80 * W
-                            and (max(ys) - min(ys)) >= 0.25 * H
-                        )
-                        # Foreground dynamic vehicle/obstacle cutouts sit ABOVE road & barriers (`z_order = 8`)!
-                        z_ord = 0 if is_full_sky_backdrop else 8
-                    else:
-                        z_ord = base_z
-                    staged_polys.append((z_ord, orig_idx, train_id, canon, pts_xy))
+                    train_id, _, _, base_z = CORRIDOR_NAME_TO_SPEC[canon]
+                    for pts_xy in clean_parts:
+                        if canon == "sky_background":
+                            xs = [p[0] for p in pts_xy]
+                            ys = [p[1] for p in pts_xy]
+                            is_full_sky_backdrop = (
+                                min(ys) <= 0.02 * H
+                                and (max(xs) - min(xs)) >= 0.80 * W
+                                and (max(ys) - min(ys)) >= 0.25 * H
+                            )
+                            # Foreground dynamic vehicle/obstacle cutouts sit ABOVE road & barriers (`z_order = 8`)!
+                            z_ord = 0 if is_full_sky_backdrop else 8
+                        else:
+                            z_ord = base_z
+                        staged_polys.append((z_ord, orig_idx, train_id, canon, pts_xy))
 
-        if frame_repaired_polys > 0:
-            repaired_frames_count += 1
+            if frame_repaired_polys > 0:
+                repaired_frames_count += 1
 
-        staged_polys.sort(key=lambda t: (t[0], t[1]))
-        layered_polys: list[tuple[int, int, str, list[list[float]]]] = [
-            (z_ord, train_id, canon, pts_xy) for z_ord, _oi, train_id, canon, pts_xy in staged_polys
-        ]
+            staged_polys.sort(key=lambda t: (t[0], t[1]))
+            layered_polys = [
+                (z_ord, train_id, canon, pts_xy) for z_ord, _oi, train_id, canon, pts_xy in staged_polys
+            ]
+
+        ego_block = filter_ego_block_for_stretch(
+            cal.get("ego_vehicle_mask", {}), stretch_id=stretch_id, width=W, height=H
+        )
 
         for z_ord, train_id, canon, pts_xy in layered_polys:
             pts_str = ";".join(f"{p[0]:.2f},{p[1]:.2f}" for p in pts_xy)
@@ -1540,8 +1712,7 @@ def convert_helium_predictions_to_cvat(
             )
             converted_polygons += 1
 
-        # Always stamp Module 1's exact SAM 2.1 `ego_vehicle_mask` (`z_order="10"`) on ALL 480 frames!
-        ego_block = cal.get("ego_vehicle_mask", {})
+        # Always stamp Module 1's exact SAM 2.1 `ego_vehicle_mask` (`z_order="10"`) on ALL frames!
         ego_polys_clipped: list[list[list[float]]] = []
         for e_poly in ego_block.get("polygons", []):
             if len(e_poly) < 3:
@@ -1571,6 +1742,7 @@ def convert_helium_predictions_to_cvat(
             carriageway_type=cw_type,
             v_vp_px=v_vp_px,
             height_px=H,
+            width_px=W,
         )
         is_failed = "FAILED_HELIUM" in flags
         if is_failed:
@@ -1703,6 +1875,7 @@ def convert_helium_predictions_to_cvat(
         "total_seed_frames_in_xml": len(ordered_fids),
         "valid_helium_frames": len(ordered_fids) - failed_frames_count,
         "failed_helium_frames": failed_frames_count,
+        "locked_human_frames_preserved": locked_frames_preserved,
         "flagged_review_frames": sum(1 for r in triage_rows if int(r["needs_review"]) == 1),
         "clean_unflagged_frames": sum(1 for r in triage_rows if int(r["needs_review"]) == 0),
         "topology_repaired_polygons": repaired_polygons_count,
@@ -1718,6 +1891,7 @@ def convert_helium_predictions_to_cvat(
         "frames_converted": len(ordered_fids),
         "valid_helium_frames": len(ordered_fids) - failed_frames_count,
         "failed_helium_frames": failed_frames_count,
+        "locked_human_frames_preserved": locked_frames_preserved,
         "mask_resolution": mask_res_label,
         "semantic_polygons_written": converted_polygons,
         "topology_repaired_polygons": repaired_polygons_count,
@@ -1737,3 +1911,375 @@ def convert_helium_predictions_to_cvat(
     if masks_low_dir is not None:
         result["masks_1024x576_dir"] = str(masks_low_dir)
     return result
+
+
+# ---------------------------------------------------------------------------
+# 4. Human-Locked CVAT XML Extraction, Remaining-442 Export & `compile-cvat-xml`
+# ---------------------------------------------------------------------------
+
+
+def _canonical_z_for_polygon(canon: str, pts_xy: list[list[float]], width: int, height: int) -> int:
+    """Return canonical CVAT `z_order` (`sky_background` cutouts=8 > barriers=6 > kerb=5 > ... > ignore=10)."""
+    if canon == "ignore_region":
+        return 10
+    if canon == "sky_background":
+        xs = [p[0] for p in pts_xy]
+        ys = [p[1] for p in pts_xy]
+        is_backdrop = min(ys) <= 0.02 * height and (max(xs) - min(xs)) >= 0.80 * width and (max(ys) - min(ys)) >= 0.25 * height
+        return 0 if is_backdrop else 8
+    return int(CORRIDOR_NAME_TO_SPEC[canon][3])
+
+
+def _parse_cvat_polygon_points(pts_str: str) -> list[list[float]]:
+    pts: list[list[float]] = []
+    for pair in pts_str.strip().split(";"):
+        pair = pair.strip()
+        if not pair:
+            continue
+        x_s, y_s = pair.split(",")
+        pts.append([round(float(x_s), 2), round(float(y_s), 2)])
+    return pts
+
+
+def load_locked_cvat_xml(
+    xml_path: Path | str,
+) -> dict[str, list[tuple[int, int, str, list[list[float]]]]]:
+    """Load a locked CVAT 1.1 XML into `{frame_id: layered_semantic_polys}` with canonical `z_order`."""
+    p = Path(xml_path)
+    root = ET.parse(p).getroot()
+    by_fid: dict[str, list[tuple[int, int, str, list[list[float]]]]] = {}
+
+    for img_el in root.findall("image"):
+        fid = Path(img_el.attrib["name"]).stem
+        W = int(float(img_el.attrib.get("width", "2560")))
+        H = int(float(img_el.attrib.get("height", "1440")))
+        staged: list[tuple[int, int, int, str, list[list[float]]]] = []
+        for idx, poly_el in enumerate(img_el.findall("polygon")):
+            canon = normalize_corridor_label(poly_el.attrib.get("label", ""))
+            if canon is None or canon == "ignore_region":
+                continue
+            pts_xy = _parse_cvat_polygon_points(poly_el.attrib.get("points", ""))
+            if len(pts_xy) < 3:
+                continue
+            z_ord = _canonical_z_for_polygon(canon, pts_xy, W, H)
+            tid = int(CORRIDOR_NAME_TO_SPEC[canon][0])
+            staged.append((z_ord, idx, tid, canon, pts_xy))
+        staged.sort(key=lambda t: (t[0], t[1]))
+        by_fid[fid] = [(z, tid, canon, pts) for z, _i, tid, canon, pts in staged]
+    return by_fid
+
+
+def lock_cvat_edits_to_xml(
+    source_xml_paths: list[Path | str],
+    output_xml_path: Path | str,
+    frame_indices: list[int] | tuple[int, ...] = HUMAN_LOCKED_38_INDICES,
+    task_name: str = "nhai_human_locked_38_corridor",
+) -> dict[str, Any]:
+    """Extract edited CVAT frames with canonical `z_order` normalization into a locked CVAT 1.1 XML.
+
+    When multiple `source_xml_paths` are provided, later paths override earlier paths for any overlapping
+    frame ID. Every polygon's `z_order` is normalized (`sky_background` cutouts=8 > barriers=6 > kerb=5 > ...).
+    """
+    want_ids = {int(i) for i in frame_indices}
+    selected_by_id: dict[int, ET.Element] = {}
+    for sp in source_xml_paths:
+        root = ET.parse(Path(sp)).getroot()
+        for img_el in root.findall("image"):
+            iid = int(img_el.attrib["id"])
+            if iid in want_ids:
+                selected_by_id[iid] = img_el
+
+    annotations = ET.Element("annotations")
+    ET.SubElement(annotations, "version").text = "1.1"
+    meta = ET.SubElement(annotations, "meta")
+    task = ET.SubElement(meta, "task")
+    ET.SubElement(task, "name").text = task_name
+    ET.SubElement(task, "size").text = str(len(selected_by_id))
+    ET.SubElement(task, "mode").text = "annotation"
+    ET.SubElement(task, "created").text = datetime.now().isoformat(timespec="seconds")
+
+    labels_el = ET.SubElement(task, "labels")
+    for _tid, lname, hex_c, _z in CORRIDOR_LABELS_SPEC:
+        lbl = ET.SubElement(labels_el, "label")
+        ET.SubElement(lbl, "name").text = lname
+        ET.SubElement(lbl, "color").text = hex_c
+        ET.SubElement(lbl, "type").text = "polygon"
+        ET.SubElement(lbl, "attributes")
+
+    total_polys = 0
+    for iid in sorted(selected_by_id.keys()):
+        src_img = selected_by_id[iid]
+        W = int(float(src_img.attrib.get("width", "2560")))
+        H = int(float(src_img.attrib.get("height", "1440")))
+        dst_img = ET.SubElement(
+            annotations,
+            "image",
+            {"id": str(iid), "name": src_img.attrib["name"], "width": str(W), "height": str(H)},
+        )
+        normalized: list[tuple[int, int, str, list[list[float]]]] = []
+        for orig_idx, poly_el in enumerate(src_img.findall("polygon")):
+            canon = normalize_corridor_label(poly_el.attrib.get("label", ""))
+            if canon is None:
+                continue
+            pts_xy = _parse_cvat_polygon_points(poly_el.attrib.get("points", ""))
+            if len(pts_xy) < 3:
+                continue
+            clean_parts, _ = repair_polygon_topology_2k(pts_xy, width=W, height=H, approx_eps_px=2.0)
+            for part in clean_parts:
+                z_ord = _canonical_z_for_polygon(canon, part, W, H)
+                normalized.append((z_ord, orig_idx, canon, part))
+
+        normalized.sort(key=lambda t: (t[0], t[1]))
+        for z_ord, _oi, canon, part in normalized:
+            pts_str = ";".join(f"{p[0]:.2f},{p[1]:.2f}" for p in part)
+            ET.SubElement(
+                dst_img,
+                "polygon",
+                {
+                    "label": canon,
+                    "source": "manual",
+                    "occluded": "0",
+                    "points": pts_str,
+                    "z_order": str(z_ord),
+                },
+            )
+            total_polys += 1
+
+    out_p = Path(output_xml_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    pretty = minidom.parseString(ET.tostring(annotations, encoding="utf-8")).toprettyxml(indent="  ", encoding="utf-8")
+    out_p.write_bytes(pretty)
+    return {
+        "locked_xml_path": str(out_p),
+        "frames_locked": len(selected_by_id),
+        "requested_frames": len(want_ids),
+        "polygons_written": total_polys,
+    }
+
+
+def export_remaining_neon_images(
+    seed_dir: Path | str,
+    output_dir: Path | str,
+    locked_frame_indices: list[int] | tuple[int, ...] = HUMAN_LOCKED_38_INDICES,
+) -> dict[str, Any]:
+    """Export all non-locked native-2K seed images into `remaining_442_images_2k/` via zero-copy hardlinks."""
+    sdir = Path(seed_dir)
+    img_dir = sdir / "images_2k"
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    all_imgs = sorted(img_dir.glob("*.jpg"), key=lambda p: p.name)
+    locked_set = {int(i) for i in locked_frame_indices}
+
+    exported = 0
+    for idx, src_p in enumerate(all_imgs):
+        if idx in locked_set:
+            continue
+        dst_p = out_dir / src_p.name
+        if dst_p.exists():
+            dst_p.unlink()
+        try:
+            os.link(src_p, dst_p)
+        except OSError:
+            shutil.copy2(src_p, dst_p)
+        exported += 1
+
+    return {
+        "total_seed_images": len(all_imgs),
+        "locked_skipped": len(all_imgs) - exported,
+        "remaining_exported": exported,
+        "output_dir": str(out_dir),
+    }
+
+
+def compile_cvat_xml_to_training_pack(
+    cvat_xml_paths: list[Path | str],
+    dataset_dir: Path | str,
+    output_dir: Path | str,
+    images_dir: Path | str | None = None,
+    tar_out: Path | str | None = None,
+    teacher_wh: tuple[int, int] = (1280, 720),
+    student_wh: tuple[int, int] = (1024, 576),
+    val_fallback_frac: float = 0.167,
+) -> dict[str, Any]:
+    """Compile finalized CVAT 1.1 XML(s) into Teacher (`1280x720`) + Student (`1024x576`) packs + `.tar`."""
+    ddir = Path(dataset_dir)
+    pool_root = ddir if (ddir / "calibrations").exists() else ddir.parent
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    explicit_img_dir = Path(images_dir) if images_dir is not None else None
+
+    # Load train/val split metadata from seed_manifest.jsonl or frames_manifest.jsonl
+    split_by_fid: dict[str, str] = {}
+    rel_img_by_fid: dict[str, str] = {}
+    for man_path in (
+        ddir / "seed_manifest.jsonl",
+        pool_root / "corridor_seed_480" / "seed_manifest.jsonl",
+        ddir / "frames_manifest.jsonl",
+        pool_root / "frames_manifest.jsonl",
+    ):
+        if man_path.exists():
+            for line in man_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                fid = str(r["frame_id"])
+                if fid not in split_by_fid and r.get("split"):
+                    split_by_fid[fid] = str(r["split"]).strip().lower()
+                if fid not in rel_img_by_fid and r.get("image_rel_path"):
+                    rel_img_by_fid[fid] = str(r["image_rel_path"])
+
+    # Merge CVAT XMLs (later XML overrides earlier XML for the same frame name)
+    merged_imgs: dict[str, ET.Element] = {}
+    for xp in cvat_xml_paths:
+        root = ET.parse(Path(xp)).getroot()
+        for img_el in root.findall("image"):
+            fid = Path(img_el.attrib["name"]).stem
+            merged_imgs[fid] = img_el
+
+    def _find_img(fid: str) -> Path | None:
+        if explicit_img_dir is not None and (explicit_img_dir / f"{fid}.jpg").exists():
+            return explicit_img_dir / f"{fid}.jpg"
+        for cand in (
+            ddir / "images_2k" / f"{fid}.jpg",
+            pool_root / "corridor_seed_480" / "images_2k" / f"{fid}.jpg",
+        ):
+            if cand.exists():
+                return cand
+        rel = rel_img_by_fid.get(fid)
+        if rel:
+            for base in (ddir, pool_root):
+                if (base / rel).exists():
+                    return base / rel
+        return None
+
+    tw, th = int(teacher_wh[0]), int(teacher_wh[1])
+    sw, sh = int(student_wh[0]), int(student_wh[1])
+    for sub in (
+        f"images_{tw}x{th}/train",
+        f"images_{tw}x{th}/val",
+        f"masks_{tw}x{th}/train",
+        f"masks_{tw}x{th}/val",
+        f"images_{sw}x{sh}/train",
+        f"images_{sw}x{sh}/val",
+        f"masks_{sw}x{sh}/train",
+        f"masks_{sw}x{sh}/val",
+    ):
+        (out_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    sorted_fids = sorted(merged_imgs.keys())
+    pixel_counts: dict[str, Counter[int]] = {"train": Counter(), "val": Counter(), "total": Counter()}
+    frame_presence: dict[str, Counter[int]] = {"train": Counter(), "val": Counter(), "total": Counter()}
+    split_counts: Counter[str] = Counter()
+    skipped_missing_img: list[str] = []
+
+    for idx_f, fid in enumerate(sorted_fids):
+        img_el = merged_imgs[fid]
+        src_img_p = _find_img(fid)
+        if src_img_p is None:
+            skipped_missing_img.append(fid)
+            continue
+        raw_bgr = cv2.imread(str(src_img_p), cv2.IMREAD_COLOR)
+        if raw_bgr is None:
+            skipped_missing_img.append(fid)
+            continue
+
+        W = int(float(img_el.attrib.get("width", str(raw_bgr.shape[1]))))
+        H = int(float(img_el.attrib.get("height", str(raw_bgr.shape[0]))))
+
+        split = split_by_fid.get(fid, "")
+        if split not in ("train", "val"):
+            # Deterministic fallback split when compiling ad-hoc XMLs without manifest
+            stride_val = max(2, int(round(1.0 / max(val_fallback_frac, 0.05))))
+            split = "val" if (idx_f % stride_val == 0) else "train"
+
+        staged_sem: list[tuple[int, int, int, str, list[list[float]]]] = []
+        ego_polys: list[list[list[float]]] = []
+        for orig_idx, poly_el in enumerate(img_el.findall("polygon")):
+            canon = normalize_corridor_label(poly_el.attrib.get("label", ""))
+            if canon is None:
+                continue
+            pts_xy = _parse_cvat_polygon_points(poly_el.attrib.get("points", ""))
+            if len(pts_xy) < 3:
+                continue
+            if canon == "ignore_region":
+                ego_polys.append(pts_xy)
+                continue
+            z_ord = _canonical_z_for_polygon(canon, pts_xy, W, H)
+            tid = int(CORRIDOR_NAME_TO_SPEC[canon][0])
+            staged_sem.append((z_ord, orig_idx, tid, canon, pts_xy))
+
+        staged_sem.sort(key=lambda t: (t[0], t[1]))
+        layered_sem = [(z, tid, canon, pts) for z, _oi, tid, canon, pts in staged_sem]
+        ego_block = {"polygons": ego_polys, "rle": {}}
+        is_failed = len(layered_sem) == 0
+
+        mask_teacher = _rasterize_indexed_mask(layered_sem, ego_block, native_wh=(W, H), target_wh=(tw, th), is_failed_frame=is_failed)
+        mask_student = _rasterize_indexed_mask(layered_sem, ego_block, native_wh=(W, H), target_wh=(sw, sh), is_failed_frame=is_failed)
+
+        img_teacher = cv2.resize(raw_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+        img_student = cv2.resize(raw_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+
+        cv2.imwrite(str(out_dir / f"images_{tw}x{th}" / split / f"{fid}.jpg"), img_teacher, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        cv2.imwrite(str(out_dir / f"masks_{tw}x{th}" / split / f"{fid}.png"), mask_teacher, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        cv2.imwrite(str(out_dir / f"images_{sw}x{sh}" / split / f"{fid}.jpg"), img_student, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        cv2.imwrite(str(out_dir / f"masks_{sw}x{sh}" / split / f"{fid}.png"), mask_student, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+
+        split_counts[split] += 1
+        vals, cnts = np.unique(mask_teacher, return_counts=True)
+        for v, c in zip(vals.tolist(), cnts.tolist()):
+            pixel_counts[split][int(v)] += int(c)
+            pixel_counts["total"][int(v)] += int(c)
+            frame_presence[split][int(v)] += 1
+            frame_presence["total"][int(v)] += 1
+
+    # Compute per-class pixel fractions and inverse-log class weights (excluding ignore_index=255)
+    valid_total_px = sum(c for k, c in pixel_counts["total"].items() if k != 255)
+    class_stats: dict[str, Any] = {}
+    for tid, lname, _hex_c, _z in CORRIDOR_LABELS_SPEC:
+        tot_px = int(pixel_counts["total"].get(tid, 0))
+        frac = (tot_px / float(max(1, valid_total_px))) if tid != 255 else (
+            tot_px / float(max(1, valid_total_px + tot_px))
+        )
+        inv_log_w = (1.0 / math.log(1.02 + frac)) if (tid != 255 and tot_px > 0) else 0.0
+        class_stats[lname] = {
+            "train_id": tid,
+            "pixels_total": tot_px,
+            "pixels_train": int(pixel_counts["train"].get(tid, 0)),
+            "pixels_val": int(pixel_counts["val"].get(tid, 0)),
+            "pixel_fraction": round(frac, 6),
+            "frames_total": int(frame_presence["total"].get(tid, 0)),
+            "frames_train": int(frame_presence["train"].get(tid, 0)),
+            "frames_val": int(frame_presence["val"].get(tid, 0)),
+            "suggested_inv_log_weight": round(inv_log_w, 4),
+        }
+
+    stats_payload = {
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "source_xmls": [str(p) for p in cvat_xml_paths],
+        "teacher_resolution": f"{tw}x{th}",
+        "student_resolution": f"{sw}x{sh}",
+        "frames_compiled": int(split_counts["train"] + split_counts["val"]),
+        "train_frames": int(split_counts["train"]),
+        "val_frames": int(split_counts["val"]),
+        "skipped_missing_images": skipped_missing_img,
+        "classes": class_stats,
+    }
+    stats_path = out_dir / "dataset_class_stats.json"
+    stats_path.write_text(json.dumps(stats_payload, indent=2), encoding="utf-8")
+
+    # Write uncompressed `.tar` archive for fast Colab A100 upload/extraction
+    tar_path = Path(tar_out) if tar_out is not None else out_dir.with_suffix(".tar")
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "w") as tf:
+        tf.add(out_dir, arcname=out_dir.name)
+
+    return {
+        "output_dir": str(out_dir),
+        "tar_path": str(tar_path),
+        "stats_path": str(stats_path),
+        "frames_compiled": stats_payload["frames_compiled"],
+        "train_frames": stats_payload["train_frames"],
+        "val_frames": stats_payload["val_frames"],
+        "skipped_missing_images": len(skipped_missing_img),
+    }

@@ -162,6 +162,8 @@ def parse_stretch_and_session(source_path: str | Path, stem: str) -> tuple[str, 
         stretch_id = f"6_badarpur_elevated_{cw_suffix}"
     elif "98_balance" in full_lower or "ramban" in full_lower:
         stretch_id = f"98_ramban_banihal_{cw_suffix}"
+    elif "10_6_access_controlled" in full_lower or "faridabad_ballabhgarh" in full_lower:
+        stretch_id = f"10_faridabad_kmp_{cw_suffix}"
     else:
         # Generic clean slug from stretch directory name
         stretch_folder = p.parent.name
